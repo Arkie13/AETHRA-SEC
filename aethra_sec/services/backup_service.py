@@ -358,8 +358,11 @@ class BackupService:
             "--single-transaction",
             "--skip-lock-tables",
             "--routines",
-            settings.database,
         ]
+        if settings.ssl_ca:
+            # Encrypt the dump's connection too, verified against the same CA.
+            command += [f"--ssl-ca={settings.ssl_ca}", "--ssl-verify-server-cert"]
+        command.append(settings.database)
 
         with self._lock:
             try:

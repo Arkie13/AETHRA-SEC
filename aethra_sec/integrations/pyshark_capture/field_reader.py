@@ -118,6 +118,15 @@ FIELDS: tuple[str, ...] = (
     "tls.record.version",
     "tls.handshake.version",
     "tls.handshake.extensions.supported_version",
+    # What pairs a request with its reply: an ICMP echo reply carries the
+    # request's identifier and sequence number, and a DNS response carries the
+    # query's transaction ID. Without them "was this answered?" can only be
+    # guessed from addresses, which is not evidence.
+    "icmp.ident",
+    "icmp.seq",
+    "icmpv6.echo.identifier",
+    "icmpv6.echo.sequence_number",
+    "dns.id",
     "_ws.col.info",
 )
 
@@ -196,6 +205,15 @@ def _number(parts: list[str], name: str) -> int | None:
         return int(head, 0) if head.startswith("0x") else int(head)
     except ValueError:
         return None
+
+
+def _first_number(parts: list[str], *names: str) -> int | None:
+    """The first of ``names`` that carries a number (IPv4 field before IPv6)."""
+    for name in names:
+        value = _number(parts, name)
+        if value is not None:
+            return value
+    return None
 
 
 def _address(parts: list[str], name: str) -> str:
@@ -349,6 +367,9 @@ def parse_line(line: str, interface: str, pcap_path: str = "") -> CapturedPacket
         arp_target_mac=_address(parts, "arp.dst.hw_mac").lower(),
         tcp_seq=_number(parts, "tcp.seq"),
         tcp_ack=_number(parts, "tcp.ack"),
+        icmp_ident=_first_number(parts, "icmp.ident", "icmpv6.echo.identifier"),
+        icmp_seq=_first_number(parts, "icmp.seq", "icmpv6.echo.sequence_number"),
+        dns_id=_number(parts, "dns.id"),
     )
 
 
@@ -372,6 +393,7 @@ class FieldCaptureReader:
         on_error: Callable[[str], None] | None = None,
         on_stopped: Callable[[str], None] | None = None,
         extended_fields: bool = True,
+        kernel_buffer_mb: int = 0,
     ) -> None:
         """Prepare the reader. Nothing is spawned until :meth:`start`.
 
@@ -398,6 +420,11 @@ class FieldCaptureReader:
         #: has to agree, or the reader looks for rotated files that the
         #: command never asked for.
         self._ring_active = bool(self._ring_filesize_kb and self._ring_files)
+        #: Size of the capture driver's buffer, passed to TShark as ``-B``.
+        #: Zero leaves TShark's default (2 MB). A larger buffer holds packets
+        #: while the pipeline is briefly behind - a flood burst, a repaint -
+        #: instead of the driver discarding them.
+        self._kernel_buffer_mb = max(0, int(kernel_buffer_mb))
         #: Recorded on every packet so the inspector can find its frame again.
         #:
         #: With ``-b`` TShark never creates the base path: it writes
@@ -445,6 +472,8 @@ class FieldCaptureReader:
                 ),
             )
         command = [str(tshark), "-i", self.interface, "-l", "-n"]
+        if self._kernel_buffer_mb:
+            command += ["-B", str(self._kernel_buffer_mb)]
         if self.bpf_filter:
             command += ["-f", self.bpf_filter]
         if self._output_file is not None:

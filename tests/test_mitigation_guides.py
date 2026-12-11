@@ -517,3 +517,73 @@ class TestTheMitigationScreenShowsTheProcedure:
             assert forbidden not in source, (
                 f"the mitigation panel references {forbidden}"
             )
+
+
+class TestHttpFloodBlocksTheSourceOnAnyProtocol:
+    """The HTTP flood recommendation: an inbound rule of protocol type Any."""
+
+    GUIDE = GUIDES["MIT-HTTP-FLOOD"]
+
+    def test_the_rule_is_any_protocol_scoped_to_the_source(self) -> None:
+        steps = self.GUIDE["procedure_steps"]
+        assert "Protocol type to Any" in steps
+        assert "Block the connection" in steps
+        assert (
+            "-Direction Inbound -Action Block -Protocol Any "
+            "-RemoteAddress <SOURCE_IP>"
+        ) in steps
+        assert "-Protocol TCP" not in steps and "-LocalPort" not in steps
+
+    def test_the_warnings_say_what_any_also_blocks(self) -> None:
+        warnings = self.GUIDE["operational_warnings"]
+        assert "blocks everything from <SOURCE_IP>" in warnings
+        assert "Always set the remote address" in warnings
+
+    def test_it_says_captured_packets_do_not_mean_the_rule_failed(self) -> None:
+        assert "before the firewall drops" in self.GUIDE["verification_steps"]
+
+    def test_the_panel_proposes_any_and_no_port(self) -> None:
+        from types import SimpleNamespace
+
+        from aethra_sec.ui.widgets.mitigation_panel import build_firewall_proposal
+
+        incident = SimpleNamespace(
+            src_ip="192.168.10.99", dst_ip="192.168.10.5", protocol="HTTP", dst_port=80
+        )
+        proposal = build_firewall_proposal([incident], block_all_protocols=True)
+        assert proposal.protocol == "Any"
+        assert "-Protocol Any" in proposal.command
+        assert "-RemoteAddress 192.168.10.99" in proposal.command
+        assert "-LocalPort" not in proposal.command
+
+    def test_a_web_server_on_a_high_port_is_not_refused_as_reply_traffic(self) -> None:
+        from types import SimpleNamespace
+
+        from aethra_sec.ui.widgets.mitigation_panel import build_firewall_proposal
+
+        incident = SimpleNamespace(
+            src_ip="192.168.10.99", dst_ip="192.168.10.5", protocol="HTTP", dst_port=8000
+        )
+        assert build_firewall_proposal([incident], block_all_protocols=True).supported
+        assert not build_firewall_proposal([incident]).supported
+
+    def test_other_categories_keep_their_own_protocol(self) -> None:
+        from types import SimpleNamespace
+
+        from aethra_sec.ui.widgets.mitigation_panel import build_firewall_proposal
+
+        incident = SimpleNamespace(
+            src_ip="192.168.10.99", dst_ip="192.168.10.5", protocol="UDP", dst_port=53
+        )
+        assert "-Protocol UDP" in build_firewall_proposal([incident]).command
+
+    def test_the_monitored_host_is_still_never_proposed(self) -> None:
+        from types import SimpleNamespace
+
+        from aethra_sec.ui.widgets.mitigation_panel import build_firewall_proposal
+
+        incident = SimpleNamespace(
+            src_ip="192.168.10.5", dst_ip="192.168.10.9", protocol="HTTP",
+            dst_port=80, affected_host_ip="192.168.10.5",
+        )
+        assert not build_firewall_proposal([incident], block_all_protocols=True).supported

@@ -46,6 +46,22 @@ COLUMNS = (
     Column("updated", "Updated", width=140),
 )
 
+#: Mitigations an operator recorded as applied, and what verification found.
+ACTION_COLUMNS = (
+    Column("applied", "Applied at", width=130),
+    Column("detection", "Detection", width=90, anchor="e"),
+    Column("traffic", "Source -> target", width=230),
+    Column("method", "Method", width=170),
+    Column("rule", "Rule / change", width=160),
+    Column("status", "Verification", width=200, colour_by="response"),
+    Column("after", "After: req / ans / unans", width=170, anchor="e"),
+    Column("firewall", "Firewall block", width=110),
+    Column("verified", "Verified at", width=130),
+)
+
+#: How far back the recorded-mitigation list reaches.
+ACTION_DAYS = 30
+
 
 class MitigationScreen(Screen):
     """Browse and (for administrators) maintain mitigation guidance."""
@@ -152,6 +168,23 @@ class MitigationScreen(Screen):
         )
         self._table.pack(fill="both", expand=True)
 
+        # --- recorded mitigations: what operators applied, and what the
+        # evidence says since. AETHRA-SEC applied none of them.
+        actions_card = Card(
+            workspace.master_pane, "Recorded mitigations",
+            subtitle=f"last {ACTION_DAYS} days - recorded by operators, verified from capture and firewall evidence",
+            fonts=self.fonts,
+        )
+        actions_card.pack(fill="x", pady=(METRICS.space_md, 0))
+        self._actions_table = DataTable(
+            workspace.master_pane, ACTION_COLUMNS, height=5,
+            empty_text=(
+                "No mitigation has been recorded. Open a detection on the Alerts "
+                "screen and choose 'Record mitigation applied' after you apply one."
+            ),
+        )
+        self._actions_table.pack(fill="x")
+
         # --- detail: the selected recommendation ------------------------
         self._detail_card = Card(
             workspace.detail_pane, "Selected mitigation",
@@ -186,6 +219,38 @@ class MitigationScreen(Screen):
             self._apply,
             name="mitigation-load",
         )
+        verifier = getattr(self.context, "response_verification", None)
+        if verifier is not None:
+            self.run_async(
+                lambda: verifier.list_actions(session, days=ACTION_DAYS),
+                self._apply_actions,
+                name="mitigation-actions-load",
+            )
+
+    def _apply_actions(self, actions: list[Any]) -> None:
+        """Render recorded mitigations and their verification state."""
+        def stamp(moment: Any) -> str:
+            return format_local(moment, "%d %b %H:%M:%S") if moment else "-"
+
+        rows = []
+        for action in actions:
+            answered = action.post_responses
+            rows.append({
+                "_id": action.id,
+                "applied": stamp(action.applied_at),
+                "detection": action.anomaly_id or "-",
+                "traffic": f"{action.source_ip} -> {action.target_ip or 'any'} ({action.protocol_family or '-'})",
+                "method": action.method.replace("_", " ").title(),
+                "rule": action.rule_name or "-",
+                "status": action.status,
+                "after": (
+                    f"{action.post_requests:,} / {answered or 0:,} / {action.post_unmatched or 0:,}"
+                    if action.post_requests is not None else "not evaluated yet"
+                ),
+                "firewall": action.firewall_status or "UNVERIFIED",
+                "verified": stamp(action.verified_at),
+            })
+        self._actions_table.set_rows(rows)
 
     def _apply(self, entries: list[MitigationRecommendation]) -> None:
         """Render the knowledge base table."""

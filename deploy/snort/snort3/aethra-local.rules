@@ -1,0 +1,45 @@
+# AETHRA-SEC local rules - Snort 3 form of ../local.rules
+#
+# Same SIDs and messages as the Snort 2 file. The only change: Snort 3 has no
+# "threshold:" rule option, so the flood rules' "type both" thresholds live in
+# aethra.lua as event_filter entries (same sid, same count/seconds).
+
+alert icmp any any -> $HOME_NET any (msg:"ICMP echo request"; itype:8; sid:1000001; rev:2; classtype:misc-activity;)
+alert tcp any any -> $HOME_NET any (msg:"TCP SYN (any port)"; flags:S; dsize:0; sid:1000002; rev:2; classtype:attempted-recon;)
+alert udp any any -> $HOME_NET 53 (msg:"UDP traffic to DNS port"; sid:1000003; rev:2; classtype:misc-activity;)
+alert tcp any any -> $HOME_NET 80 (msg:"TCP SYN to HTTP port"; flags:S; sid:1000004; rev:2; classtype:attempted-recon;)
+alert tcp any any -> $HOME_NET 443 (msg:"TCP SYN to HTTPS port"; flags:S; sid:1000005; rev:2; classtype:attempted-recon;)
+alert icmp any any -> $HOME_NET any (msg:"ICMP flood - possible ping flood/DoS"; itype:8; sid:1000006; rev:3; classtype:attempted-dos;)
+alert tcp any any -> $HOME_NET any (msg:"TCP SYN flood - possible DoS"; flags:S; sid:1000007; rev:3; classtype:attempted-dos;)
+alert udp !$HOME_NET !443 -> $HOME_NET any (msg:"UDP flood - possible DoS"; sid:1000008; rev:4; classtype:attempted-dos;)
+alert tcp any any -> $HOME_NET 80 (msg:"HTTP port SYN flood - possible web server DoS"; flags:S; sid:1000009; rev:3; classtype:attempted-dos;)
+alert tcp any any -> $HOME_NET 443 (msg:"HTTPS port SYN flood - possible web server DoS"; flags:S; sid:1000010; rev:3; classtype:attempted-dos;)
+
+# port_scan (gid 122) events only become alerts when their rule stubs are
+# loaded. Equivalent of sfportscan's alerts in the Snort 2 config.
+alert ( gid:122; sid:1; msg:"(port_scan) TCP portscan"; )
+alert ( gid:122; sid:2; msg:"(port_scan) TCP decoy portscan"; )
+alert ( gid:122; sid:3; msg:"(port_scan) TCP portsweep"; )
+alert ( gid:122; sid:4; msg:"(port_scan) TCP distributed portscan"; )
+alert ( gid:122; sid:5; msg:"(port_scan) TCP filtered portscan"; )
+alert ( gid:122; sid:6; msg:"(port_scan) TCP filtered decoy portscan"; )
+alert ( gid:122; sid:7; msg:"(port_scan) TCP filtered portsweep"; )
+alert ( gid:122; sid:8; msg:"(port_scan) TCP filtered distributed portscan"; )
+alert ( gid:122; sid:9; msg:"(port_scan) IP protocol scan"; )
+alert ( gid:122; sid:10; msg:"(port_scan) IP decoy protocol scan"; )
+alert ( gid:122; sid:11; msg:"(port_scan) IP protocol sweep"; )
+alert ( gid:122; sid:12; msg:"(port_scan) IP distributed protocol scan"; )
+alert ( gid:122; sid:13; msg:"(port_scan) IP filtered protocol scan"; )
+alert ( gid:122; sid:14; msg:"(port_scan) IP filtered decoy protocol scan"; )
+alert ( gid:122; sid:15; msg:"(port_scan) IP filtered protocol sweep"; )
+alert ( gid:122; sid:16; msg:"(port_scan) IP filtered distributed protocol scan"; )
+alert ( gid:122; sid:17; msg:"(port_scan) UDP portscan"; )
+alert ( gid:122; sid:18; msg:"(port_scan) UDP decoy portscan"; )
+alert ( gid:122; sid:19; msg:"(port_scan) UDP portsweep"; )
+alert ( gid:122; sid:20; msg:"(port_scan) UDP distributed portscan"; )
+alert ( gid:122; sid:21; msg:"(port_scan) UDP filtered portscan"; )
+alert ( gid:122; sid:22; msg:"(port_scan) UDP filtered decoy portscan"; )
+alert ( gid:122; sid:23; msg:"(port_scan) UDP filtered portsweep"; )
+alert ( gid:122; sid:24; msg:"(port_scan) UDP filtered distributed portscan"; )
+alert ( gid:122; sid:25; msg:"(port_scan) ICMP sweep"; )
+alert ( gid:122; sid:26; msg:"(port_scan) ICMP filtered sweep"; )

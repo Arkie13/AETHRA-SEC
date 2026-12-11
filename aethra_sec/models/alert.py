@@ -191,6 +191,9 @@ class SnortStatus:
     parse_failures: int = 0
     last_error: str = ""
     detail: str = ""
+    #: Whether the Snort engine process itself was found running (None: not checked).
+    engine_running: bool | None = None
+    engine_detail: str = ""
 
     @property
     def status_text(self) -> str:

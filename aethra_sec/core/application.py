@@ -158,6 +158,9 @@ class ApplicationContext:
         self.health: HealthService | None = None
         self.retention: RetentionService | None = None
         self.backup: BackupService | None = None
+        #: Response evidence for detections and verification of recorded
+        #: mitigations (Major Improvement, Part 1). Read-only on the firewall.
+        self.response_verification: Any = None
 
     # ------------------------------------------------------------------
     # Properties
@@ -267,6 +270,8 @@ class ApplicationContext:
 
             self._register_jobs()
             self.scheduler.start()
+            if self.response_verification is not None:
+                self.response_verification.start()
 
             if self.audit is not None:
                 self.audit.record(
@@ -349,6 +354,18 @@ class ApplicationContext:
         # New Snort alerts are graded on the §3.9.8 pps legend from the live
         # capture rate of their source, the same bands as a flood.
         self.snort.set_rate_probe(self.capture.rules.source_rate)
+        from aethra_sec.database.repositories.response_evidence import (
+            ResponseEvidenceRepository,
+        )
+        from aethra_sec.services.response_verification import ResponseVerificationService
+
+        capture = self.capture
+        self.response_verification = ResponseVerificationService(
+            capture.flows, ResponseEvidenceRepository(db), self.audit, self.access,
+            local_addresses=lambda: capture.view.statistics().local_addresses,
+            capture_running=lambda: capture.is_running,
+        )
+        capture.episode_listener = self.response_verification.track
         self.mitigation = MitigationService(
             mitigation_repo, self.audit, self.access, incident_repo
         )
@@ -413,7 +430,8 @@ class ApplicationContext:
             self.settings.report_dir,
         )
         self.logs = LogService(
-            audit_repo, error_repo, self.audit, self.access, self.settings.log_dir
+            audit_repo, error_repo, self.audit, self.access, self.settings.log_dir,
+            scans=scan_repo, alerts=alert_repo,
         )
         self.notifications = NotificationService(
             notification_repo, error_repo, self.settings_service, self.event_bus
@@ -803,6 +821,11 @@ class ApplicationContext:
 
             for label, action in (
                 ("capture", lambda: self.capture.shutdown() if self.capture else None),
+                (
+                    "response verification",
+                    lambda: self.response_verification.close()
+                    if self.response_verification else None,
+                ),
                 ("nmap", lambda: self.nmap.shutdown() if self.nmap else None),
                 ("snort", lambda: self.snort.stop(reason) if self.snort else None),
                 ("scheduler", self.scheduler.stop),

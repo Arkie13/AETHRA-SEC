@@ -276,6 +276,33 @@ class HealthScreen(Screen):
             lines.extend(["", "CAPTURE PIPELINE", ""])
             for key, value in capture_service.counters.snapshot().items():
                 lines.append(f"  {key:<22}: {value}")
+            flows = getattr(capture_service, "flows", None)
+            if flows is not None:
+                stats = flows.statistics()
+                lines.extend(["", "REQUEST / RESPONSE CORRELATION (this capture session)", ""])
+                for key in ("requests", "responses", "replies", "errors", "unmatched",
+                            "unknown", "other", "pending", "flows"):
+                    lines.append(f"  {key:<22}: {format_count(int(getattr(stats, key)))}")
+                if stats.dropped:
+                    for reason, count in stats.dropped.items():
+                        lines.append(f"  shed                  : {format_count(count)}  ({reason})")
+                else:
+                    lines.append("  shed                  : 0")
+
+        verifier = getattr(self.context, "response_verification", None)
+        if verifier is not None:
+            lines.extend(["", "RESPONSE VERIFICATION", ""])
+            for key, value in verifier.statistics().items():
+                lines.append(f"  {key:<22}: {value}")
+            firewall = verifier.last_firewall
+            lines.extend(["", "FIREWALL EVIDENCE SOURCES (read-only; AETHRA-SEC never changes the firewall)", ""])
+            if firewall is None:
+                lines.append("  not read yet - read when a detection or recorded mitigation needs it")
+            else:
+                lines.append(f"  read at               : {format_local(firewall.checked_at)}")
+                for report in firewall.sources:
+                    lines.append(f"  {report.source}: {report.state.value}")
+                    lines.append(f"      {report.detail}")
 
         self._runtime_text.configure(state="normal")
         self._runtime_text.delete("1.0", "end")

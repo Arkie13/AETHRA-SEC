@@ -151,6 +151,7 @@ class DatabaseManager:
                 collation="utf8mb4_unicode_ci",
                 use_pure=True,
                 time_zone="+00:00",
+                **settings.ssl_options(),
             )
         except MySQLError as exc:
             detail = str(exc)
@@ -482,6 +483,7 @@ def server_reachable(settings: DatabaseSettings) -> tuple[bool, str]:
             user=settings.user,
             password=settings.password,
             connection_timeout=settings.connect_timeout,
+            **settings.ssl_options(),
         )
     except MySQLError as exc:
         return False, str(exc)

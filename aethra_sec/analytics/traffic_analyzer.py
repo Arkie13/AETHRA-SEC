@@ -38,6 +38,13 @@ DEFAULT_WINDOW_SECONDS = 300
 #: dropped keys are by definition the rare ones.
 MAX_KEYS_PER_BUCKET = 4000
 
+#: How far a counter may grow past the cap before it is trimmed back to it.
+#: Trimming sorts the counter, so trimming at the cap itself meant a full sort on
+#: every packet once a flood with random source ports filled a bucket: measured on
+#: a 15 October 2026 flood capture, this method alone held the worker to about
+#: 8,500 packets/s. With the slack, one sort is spread over a thousand new keys.
+TRIM_SLACK = MAX_KEYS_PER_BUCKET // 4
+
 
 @dataclass
 class SecondBucket:
@@ -65,15 +72,20 @@ class SecondBucket:
     protocol_bytes: Counter = field(default_factory=Counter)
     app_protocols: Counter = field(default_factory=Counter)
 
-    def trim(self, limit: int = MAX_KEYS_PER_BUCKET) -> None:
+    def trim(self, limit: int = MAX_KEYS_PER_BUCKET, slack: int = TRIM_SLACK) -> None:
         """Cap cardinality so a scan against thousands of hosts cannot grow
-        this bucket without bound."""
+        this bucket without bound.
+
+        A counter is cut back to ``limit`` once it exceeds ``limit + slack``, so
+        it never holds more than that many keys and is sorted once per
+        ``slack`` new keys rather than once per packet.
+        """
         for counter in (
             self.sources, self.destinations, self.source_bytes,
             self.destination_bytes, self.dst_ports, self.src_ports,
             self.conversations, self.conversation_bytes,
         ):
-            if len(counter) > limit:
+            if len(counter) > limit + slack:
                 for key, _ in counter.most_common()[limit:]:
                     del counter[key]
 

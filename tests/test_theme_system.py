@@ -63,9 +63,9 @@ def contrast(one: str, two: str) -> float:
 class TestThemeSwitching:
     """One palette object, swapped in place."""
 
-    def test_dark_is_the_default(self) -> None:
-        assert DEFAULT_THEME == "dark"
-        assert THEMES[DEFAULT_THEME] is DARK_PALETTE
+    def test_light_is_the_default(self) -> None:
+        assert DEFAULT_THEME == "light"
+        assert THEMES[DEFAULT_THEME] is LIGHT_PALETTE
 
     def test_switching_keeps_the_same_palette_object(self) -> None:
         """Identity matters: thirty-odd modules hold this exact reference.
@@ -87,9 +87,9 @@ class TestThemeSwitching:
             ), field_.name
 
     def test_an_unknown_theme_falls_back_rather_than_half_applying(self) -> None:
-        set_theme("light")
+        set_theme("dark")
         assert set_theme("solarized-neon") == DEFAULT_THEME
-        assert PALETTE.background == DARK_PALETTE.background
+        assert PALETTE.background == LIGHT_PALETTE.background
 
     def test_derived_colour_maps_follow_the_theme(self) -> None:
         """These are built from the palette, so they must be rebuilt with it."""

@@ -7,6 +7,8 @@
 .env.local
 *.env
 !.env.example
+# Key for the integrity seals on stored findings
+integrity.key
 
 # Python
 __pycache__/

@@ -134,6 +134,7 @@ class HelpScreen(Screen):
             ("Detection rules", self._detection_rules()),
             ("Risk & correlation", self._risk()),
             ("Mitigation & reports", self._mitigation()),
+            ("Requests & firewall", self._requests_and_firewall()),
             ("Common errors", self._errors()),
         ):
             frame = ttk.Frame(notebook, style="TFrame", padding=10)
@@ -477,6 +478,68 @@ records are chained with SHA-256 hashes. Logs > Verify integrity recomputes the
 chain and reports any record that was changed, removed or re-ordered. A failed
 verification is reported as LOG INTEGRITY WARNING and is never silently
 corrected.
+"""
+
+    @staticmethod
+    def _requests_and_firewall() -> str:
+        """Explain packet types, response correlation and firewall verification."""
+        return """REQUESTS, RESPONSES AND FIREWALL VERIFICATION
+
+WHY A BLOCKED ATTACK IS STILL DETECTED
+AETHRA-SEC captures with Npcap at the network adapter. Windows Defender
+Firewall decides whether to drop a packet *after* that point, so a packet the
+firewall blocks has already been captured. A flood you have blocked therefore
+keeps being observed and the detection stays active. That is correct: the
+attacker is still sending. AETHRA-SEC never hides it.
+
+What changes when a block works is the other half of the conversation: the
+target stops answering. That is what the Response column, the Alerts evidence
+and the mitigation status measure.
+
+PACKET TYPE (Live Monitoring)
+Decided only from fields TShark decoded for the frame - never from a port.
+  TCP   SYN = CONNECTION INITIATION, SYN-ACK = CONNECTION ACCEPTANCE,
+        RST = CONNECTION RESET, FIN = CONNECTION TERMINATION,
+        ACK only = ACKNOWLEDGEMENT, HTTP request line = REQUEST,
+        HTTP status line = RESPONSE, other data segments = OTHER.
+  ICMP  echo/timestamp request = REQUEST, echo/timestamp reply = REPLY,
+        unreachable / time exceeded / parameter problem = ERROR RESPONSE.
+        ICMPv6 echo is handled the same way.
+  UDP   only DNS (query/response, paired by transaction ID) is classified.
+        Any other UDP is UNKNOWN: UDP itself has no request or reply.
+  ARP   opcode 1 = REQUEST, opcode 2 = REPLY.
+  HTTPS content is encrypted and is never called a request or a response.
+
+RESPONSE COLUMN
+  AWAITING RESPONSE        a request whose answer has not arrived yet
+  RESPONSE OBSERVED        a request that was answered
+  NO RESPONSE OBSERVED     nothing answered it within the response timeout
+                           (3 seconds)
+  RESPONSE TO OBSERVED REQUEST   an answer paired with its request
+  NO OBSERVED REQUEST      an answer to a request this capture did not see
+  NOT CORRELATED           no field exists to pair it (for example plain UDP)
+
+NO RESPONSE IS NOT THE SAME AS A CONFIRMED BLOCK
+A missing reply is consistent with a firewall drop, but also with a host that
+is down, a service that ignores the request, or a reply that left by a path
+this adapter cannot see. AETHRA-SEC reports "Firewall block status: CONFIRMED"
+only when Windows itself recorded the drop:
+  - pfirewall.log DROP lines (needs LogDroppedConnections enabled), or
+  - Security events 5152 / 5157 (needs the Filtering Platform Packet Drop audit).
+Both need administrator rights to enable and to read. Otherwise the status is
+UNVERIFIED. A matching enabled block rule is shown separately: it proves a rule
+was configured, not that it matched a packet. AETHRA-SEC only reads the
+firewall; it never changes it.
+
+RECORDING A MITIGATION
+After you apply a mitigation yourself, open the detection on the Alerts screen
+and choose "Record mitigation applied". AETHRA-SEC then compares what happens
+afterwards:
+  MITIGATION VERIFIED        firewall drops confirmed and no replies since
+  BLOCK ACTIVITY OBSERVED    firewall drops confirmed, but some replies remain
+  MITIGATION NOT VERIFIED    the target is still answering the source
+  VERIFICATION INCONCLUSIVE  no replies, but no firewall drop record either
+  MITIGATION APPLIED         no traffic from the source since it was recorded
 """
 
     @staticmethod

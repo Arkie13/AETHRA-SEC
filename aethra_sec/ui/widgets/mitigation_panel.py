@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from tkinter import ttk
 from typing import Any, Callable
 
+from aethra_sec.models.enums import ThreatCategory
 from aethra_sec.ui.theme import METRICS, PALETTE, Fonts, severity_colour
 from aethra_sec.ui.widgets.cards import ScrollableFrame
 
@@ -74,8 +75,16 @@ class FirewallProposal:
         return " ".join(parts)
 
 
-def build_firewall_proposal(incidents: list[Any]) -> FirewallProposal:
+def build_firewall_proposal(
+    incidents: list[Any], *, block_all_protocols: bool = False
+) -> FirewallProposal:
     """Derive firewall parameters from incidents actually bound to an entry.
+
+    ``block_all_protocols`` proposes protocol type Any with no port: every
+    connection from the source. It is used for HTTP floods, whose requests
+    establish that the destination port is a listening server, so the
+    ephemeral-port refusal below does not apply to them (a lab web server on
+    port 8000 is not reply traffic). Every other refusal still stands.
 
     Refuses in three situations rather than guessing: no bound evidence at
     all, no source address in that evidence, and evidence whose traffic is a
@@ -151,7 +160,11 @@ def build_firewall_proposal(incidents: list[Any]) -> FirewallProposal:
         destination_port = int(port) if port is not None else None
     except (TypeError, ValueError):
         destination_port = None
-    if destination_port is not None and destination_port >= EPHEMERAL_PORT_FLOOR:
+    if (
+        not block_all_protocols
+        and destination_port is not None
+        and destination_port >= EPHEMERAL_PORT_FLOOR
+    ):
         return FirewallProposal(
             supported=False,
             reason=(
@@ -170,8 +183,8 @@ def build_firewall_proposal(incidents: list[Any]) -> FirewallProposal:
         direction="INBOUND",
         source=source,
         destination=destination or NOT_AVAILABLE,
-        protocol=protocol or NOT_AVAILABLE,
-        port=str(port) if port else NOT_AVAILABLE,
+        protocol="Any" if block_all_protocols else (protocol or NOT_AVAILABLE),
+        port=NOT_AVAILABLE if block_all_protocols else (str(port) if port else NOT_AVAILABLE),
         scope="Single host",
     )
 
@@ -292,7 +305,12 @@ class MitigationPanel(ScrollableFrame):
         self._section("Operational risks and warnings",
                       getattr(entry, "operational_warnings", ""))
         self._render_evidence(self._incidents)
-        self._render_firewall(build_firewall_proposal(self._incidents))
+        self._render_firewall(
+            build_firewall_proposal(
+                self._incidents,
+                block_all_protocols=getattr(entry, "category", None) is ThreatCategory.HTTP_FLOOD,
+            )
+        )
         self._render_verification(entry)
         self._render_rollback(entry)
         # Widths are only real after layout runs, so wrap on the next idle.

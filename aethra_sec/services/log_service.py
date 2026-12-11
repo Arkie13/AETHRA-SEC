@@ -8,6 +8,7 @@ pruning in :class:`aethra_sec.services.retention_service.RetentionService`.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,18 +16,26 @@ from typing import Any
 from aethra_sec.core.errors import IntegrityError
 from aethra_sec.core.permissions import Permission
 from aethra_sec.core.session import Session
+from aethra_sec.database.repositories.alerts import AlertRepository
 from aethra_sec.database.repositories.audit import AuditRepository
+from aethra_sec.database.repositories.scans import ScanRepository
 from aethra_sec.database.repositories.settings import ErrorRepository
 from aethra_sec.models.system import AppError
 from aethra_sec.models.user import AuditRecord
 from aethra_sec.security.audit import AuditAction, AuditCategory, AuditService
-from aethra_sec.security.integrity import IntegrityReport
+from aethra_sec.security.integrity import IntegrityIssue, IntegrityReport
 from aethra_sec.security.rbac import AccessControl
 from aethra_sec.utils.logging import get_logger
 from aethra_sec.utils.timeutil import format_local
 from aethra_sec.utils.validation import resolve_within, safe_filename
 
 LOGGER = get_logger("services.logs")
+
+#: Sealed table -> how its records are named in an integrity issue.
+SEALED_RECORDS = {
+    "snort_alerts": ("Snort alert", "ALERT"),
+    "traffic_anomalies": ("Detection", "DETECTION"),
+}
 
 AUDIT_EXPORT_COLUMNS = (
     "ID", "Time", "User", "Action", "Category", "Target type", "Target",
@@ -44,6 +53,8 @@ class LogService:
         audit: AuditService,
         access: AccessControl,
         log_dir: Path,
+        scans: ScanRepository | None = None,
+        alerts: AlertRepository | None = None,
     ) -> None:
         """Wire the service to its collaborators."""
         self._repository = repository
@@ -51,6 +62,8 @@ class LogService:
         self._audit = audit
         self._access = access
         self._log_dir = Path(log_dir)
+        self._scans = scans
+        self._alerts = alerts
 
     # ------------------------------------------------------------------
     # Reads
@@ -118,9 +131,48 @@ class LogService:
     # Integrity (§56)
     # ------------------------------------------------------------------
     def verify_integrity(self, session: Session) -> IntegrityReport:
-        """Verify the audit hash chain and audit the verification itself."""
+        """Verify the audit hash chain and the finding seals, and audit the verification itself.
+
+        A finding whose seal no longer matches, or that has none, is reported
+        alongside the audit-chain issues so one verification covers both.
+        """
         live = self._access.require(session, Permission.LOG_VERIFY, target="audit_logs")
         report = self._audit.verify()
+        if self._scans is not None:
+            seals = self._scans.verify_finding_seals()
+            extra = [
+                IntegrityIssue(fid, "FINDING_ALTERED",
+                               f"Assessment finding {fid} does not match its integrity seal: "
+                               "it was changed outside the application.")
+                for fid in seals.altered
+            ] + [
+                IntegrityIssue(fid, "FINDING_UNSEALED",
+                               f"Assessment finding {fid} carries no integrity seal, which the "
+                               "application never leaves empty.")
+                for fid in seals.unsealed
+            ]
+            report = replace(report, checked=report.checked + seals.checked,
+                             issues=report.issues + tuple(extra))
+            LOGGER.info("Finding seals: %d checked, %d altered, %d unsealed.",
+                        seals.checked, len(seals.altered), len(seals.unsealed))
+        if self._alerts is not None:
+            for table, seals in self._alerts.verify_seals().items():
+                what, kind = SEALED_RECORDS[table]
+                extra = [
+                    IntegrityIssue(rid, f"{kind}_ALTERED",
+                                   f"{what} {rid} does not match its integrity seal: "
+                                   "it was changed outside the application.")
+                    for rid in seals.altered
+                ] + [
+                    IntegrityIssue(rid, f"{kind}_UNSEALED",
+                                   f"{what} {rid} carries no integrity seal, which the "
+                                   "application never leaves empty.")
+                    for rid in seals.unsealed
+                ]
+                report = replace(report, checked=report.checked + seals.checked,
+                                 issues=report.issues + tuple(extra))
+                LOGGER.info("%s seals: %d checked, %d altered, %d unsealed.", what,
+                            seals.checked, len(seals.altered), len(seals.unsealed))
         self._audit.record(
             AuditAction.LOG_INTEGRITY_VERIFIED,
             session=live,

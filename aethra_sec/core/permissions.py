@@ -36,6 +36,7 @@ class Permission:
     SCAN_VIEW = "scan.view"
     SCAN_RUN = "scan.run"
     SCAN_STOP = "scan.stop"
+    FINDING_MANAGE = "finding.manage"
 
     HOST_VIEW = "host.view"
     HOST_MANAGE = "host.manage"
@@ -96,6 +97,10 @@ PERMISSION_SPECS: tuple[PermissionSpec, ...] = (
     PermissionSpec(
         Permission.SCAN_STOP, "Stop assessments",
         "Stop a running assessment.", "assessment",
+    ),
+    PermissionSpec(
+        Permission.FINDING_MANAGE, "Manage assessment findings",
+        "Mark an assessment finding resolved or reopen it.", "assessment",
     ),
     PermissionSpec(
         Permission.HOST_VIEW, "View host inventory",

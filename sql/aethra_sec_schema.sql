@@ -18,7 +18,7 @@
 -- To use a different schema name, change it in the two statements below and
 -- set AETHRA_DB_NAME in your .env to match.
 --
--- Contains: 35 tables plus the reference rows a working installation needs
+-- Contains: 38 tables plus the reference rows a working installation needs
 --           (roles, permissions, settings, mitigation knowledge base).
 -- Contains NO user accounts and NO security records: hosts, packets, scans,
 -- findings, alerts, anomalies and incidents are created empty and fill only
@@ -52,7 +52,7 @@ SET FOREIGN_KEY_CHECKS = 1;
 
 
 -- --------------------------------------------------------------------------
--- 2. Tables (35), in dependency order
+-- 2. Tables (38), in dependency order
 -- --------------------------------------------------------------------------
 
 -- Ordering matters: incidents and mitigation_recommendations are
@@ -402,6 +402,7 @@ CREATE TABLE IF NOT EXISTS scan_findings (
     source                  VARCHAR(16)  NOT NULL DEFAULT 'NMAP',
     resolved_at             DATETIME(6)  NULL,
     created_at              DATETIME(6)  NOT NULL,
+    integrity_seal          CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_findings_scan (scan_id),
     KEY ix_findings_host (host_id),
@@ -456,6 +457,9 @@ CREATE TABLE IF NOT EXISTS traffic_records (
     src_mac         VARCHAR(17)  NOT NULL DEFAULT '',
     dst_mac         VARCHAR(17)  NOT NULL DEFAULT '',
     info            VARCHAR(255) NOT NULL DEFAULT '',
+    -- Request/response role (analytics.packet_classification). NULL on rows
+    -- stored before it was recorded: unknown, not "none".
+    packet_type     VARCHAR(24)  NULL,
     PRIMARY KEY (id),
     KEY ix_traffic_captured (captured_at),
     KEY ix_traffic_src (src_ip, captured_at),
@@ -631,6 +635,7 @@ CREATE TABLE IF NOT EXISTS snort_alerts (
     last_alert_time     DATETIME(6)  NULL,
     peak_pps            DECIMAL(14,1) NULL,
     created_at          DATETIME(6)  NOT NULL,
+    integrity_seal      CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_alerts_time (alert_time),
     KEY ix_alerts_last_alert (last_alert_time),
@@ -689,6 +694,7 @@ CREATE TABLE IF NOT EXISTS traffic_anomalies (
     evaluation          VARCHAR(20)  NOT NULL DEFAULT 'UNCLASSIFIED',
     source              VARCHAR(16)  NOT NULL DEFAULT 'PYSHARK',
     created_at          DATETIME(6)  NOT NULL,
+    integrity_seal      CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_anomalies_created (created_at),
     KEY ix_anomalies_rule (rule_id),
@@ -928,6 +934,93 @@ CREATE TABLE IF NOT EXISTS evaluation_run_detections (
         FOREIGN KEY (run_id) REFERENCES evaluation_runs (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- anomaly_response_observations
+CREATE TABLE IF NOT EXISTS anomaly_response_observations (
+    -- One row per AETHRA-SEC detection episode: what the capture saw come
+    -- back from the target. Kept apart from traffic_anomalies so the
+    -- detection record itself is never rewritten by this evidence.
+    anomaly_id          BIGINT UNSIGNED NOT NULL,
+    requester_ip        VARCHAR(45)  NOT NULL DEFAULT '',
+    responder_ip        VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    requests            INT UNSIGNED NOT NULL DEFAULT 0,
+    responses           INT UNSIGNED NOT NULL DEFAULT 0,
+    error_responses     INT UNSIGNED NOT NULL DEFAULT 0,
+    unmatched           INT UNSIGNED NOT NULL DEFAULT 0,
+    unknown_packets     INT UNSIGNED NOT NULL DEFAULT 0,
+    reverse_packets     INT UNSIGNED NOT NULL DEFAULT 0,
+    responder_is_local  TINYINT(1)   NULL,
+    observation_status  VARCHAR(48)  NOT NULL DEFAULT 'OBSERVED',
+    firewall_status     VARCHAR(16)  NULL,
+    last_request_at     DATETIME(6)  NULL,
+    last_response_at    DATETIME(6)  NULL,
+    counted_from        DATETIME(6)  NULL,
+    updated_at          DATETIME(6)  NOT NULL,
+    PRIMARY KEY (anomaly_id),
+    KEY ix_response_obs_status (observation_status),
+    CONSTRAINT fk_response_obs_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- mitigation_actions
+CREATE TABLE IF NOT EXISTS mitigation_actions (
+    -- An operator's record that a mitigation was applied outside AETHRA-SEC
+    -- (AETHRA-SEC never changes a firewall), and what the capture and the
+    -- firewall showed afterwards.
+    id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    anomaly_id          BIGINT UNSIGNED NULL,
+    source_ip           VARCHAR(45)  NOT NULL DEFAULT '',
+    target_ip           VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    method              VARCHAR(48)  NOT NULL DEFAULT 'WINDOWS_FIREWALL_RULE',
+    rule_name           VARCHAR(190) NOT NULL DEFAULT '',
+    note                TEXT         NULL,
+    applied_at          DATETIME(6)  NOT NULL,
+    recorded_by         INT UNSIGNED NULL,
+    recorded_at         DATETIME(6)  NOT NULL,
+    status              VARCHAR(40)  NOT NULL DEFAULT 'MITIGATION APPLIED',
+    status_detail       TEXT         NULL,
+    post_requests       INT UNSIGNED NULL,
+    post_responses      INT UNSIGNED NULL,
+    post_unmatched      INT UNSIGNED NULL,
+    firewall_status     VARCHAR(16)  NULL,
+    verified_at         DATETIME(6)  NULL,
+    PRIMARY KEY (id),
+    KEY ix_mitigation_actions_anomaly (anomaly_id),
+    KEY ix_mitigation_actions_source (source_ip, applied_at),
+    CONSTRAINT fk_mitigation_actions_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE SET NULL,
+    CONSTRAINT fk_mitigation_actions_user
+        FOREIGN KEY (recorded_by) REFERENCES users (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- firewall_evidence
+CREATE TABLE IF NOT EXISTS firewall_evidence (
+    -- What Windows Defender Firewall could tell, each time it was asked.
+    -- Read-only evidence: nothing here reflects a change AETHRA-SEC made.
+    id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    collected_at        DATETIME(6)  NOT NULL,
+    anomaly_id          BIGINT UNSIGNED NULL,
+    mitigation_action_id BIGINT UNSIGNED NULL,
+    source_ip           VARCHAR(45)  NOT NULL DEFAULT '',
+    target_ip           VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    block_status        VARCHAR(16)  NOT NULL DEFAULT 'UNVERIFIED',
+    drop_events         INT UNSIGNED NULL,
+    drop_source         VARCHAR(64)  NOT NULL DEFAULT '',
+    first_drop_at       DATETIME(6)  NULL,
+    last_drop_at        DATETIME(6)  NULL,
+    matching_rules      TEXT         NULL,
+    detail              TEXT         NULL,
+    PRIMARY KEY (id),
+    KEY ix_firewall_evidence_anomaly (anomaly_id, collected_at),
+    KEY ix_firewall_evidence_action (mitigation_action_id),
+    CONSTRAINT fk_firewall_evidence_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE SET NULL,
+    CONSTRAINT fk_firewall_evidence_action
+        FOREIGN KEY (mitigation_action_id) REFERENCES mitigation_actions (id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- --------------------------------------------------------------------------
 -- 3. Roles, permissions and grants
 -- --------------------------------------------------------------------------
@@ -943,6 +1036,7 @@ INSERT INTO permissions (code, name, description, category) VALUES
     ('scan.view', 'View assessments', 'View vulnerability assessment results and scan history.', 'assessment'),
     ('scan.run', 'Run assessments', 'Start an authorised Nmap vulnerability assessment.', 'assessment'),
     ('scan.stop', 'Stop assessments', 'Stop a running assessment.', 'assessment'),
+    ('finding.manage', 'Manage assessment findings', 'Mark an assessment finding resolved or reopen it.', 'assessment'),
     ('host.view', 'View host inventory', 'View discovered hosts and host detail pages.', 'inventory'),
     ('host.manage', 'Manage host inventory', 'Edit host labels, trust status and inventory records.', 'inventory'),
     ('alert.view', 'View IDS alerts', 'View Snort alerts and their evidence.', 'detection'),
@@ -970,7 +1064,7 @@ INSERT INTO roles (name, description, created_at) VALUES
     ('USER', 'Standard analyst access: dashboard, monitoring, authorised assessments, alerts, incidents, mitigation guidance and reports.', UTC_TIMESTAMP(6))
 ON DUPLICATE KEY UPDATE description = VALUES(description);
 
--- ADMIN: 27 permission(s)
+-- ADMIN: 28 permission(s)
 INSERT INTO role_permissions (role_id, permission_id, granted_at)
 SELECT r.id, p.id, UTC_TIMESTAMP(6)
 FROM roles r
@@ -982,6 +1076,7 @@ JOIN permissions p ON p.code IN (
     'scan.view',
     'scan.run',
     'scan.stop',
+    'finding.manage',
     'host.view',
     'host.manage',
     'alert.view',
@@ -1030,7 +1125,7 @@ WHERE r.name = 'USER'
 ON DUPLICATE KEY UPDATE granted_at = role_permissions.granted_at;
 
 -- --------------------------------------------------------------------------
--- 4. Tunable settings (78)
+-- 4. Tunable settings (81)
 -- --------------------------------------------------------------------------
 
 -- Detection thresholds, correlation, capture, retention, interface,
@@ -1058,6 +1153,9 @@ INSERT INTO system_settings (setting_key, setting_value, value_type, category, d
     ('correlation.enabled', 'true', 'bool', 'correlation', 'Master switch for the threat correlation engine.', UTC_TIMESTAMP(6)),
     ('correlation.min_events_for_incident', '1', 'int', 'correlation', 'Number of correlated evidence events required before an incident is created. 1 means every qualifying security event yields an incident.', UTC_TIMESTAMP(6)),
     ('capture.queue_size', '20000', 'int', 'capture', 'Maximum number of decoded packets buffered between the capture reader and the processing worker. Excess packets are dropped and counted rather than growing memory without bound.', UTC_TIMESTAMP(6)),
+    ('capture.auto_restart', 'true', 'bool', 'capture', 'Restart packet capture automatically when the capture process ends without being asked to, so monitoring resumes within seconds instead of waiting for an operator. Every restart is written to the audit log.', UTC_TIMESTAMP(6)),
+    ('capture.auto_restart_limit', '5', 'int', 'capture', 'How many automatic restarts are allowed within ten minutes. Beyond this the capture is left stopped and reported as failed, so a broken setup does not restart in a loop.', UTC_TIMESTAMP(6)),
+    ('capture.kernel_buffer_mb', '64', 'int', 'capture', 'Size of the capture driver''s buffer, in megabytes, passed to TShark as -B. It holds packets while the pipeline is briefly behind, such as during a flood burst, instead of the driver discarding them. 0 keeps TShark''s default of 2 MB.', UTC_TIMESTAMP(6)),
     ('capture.pcap_ring_mb', '64', 'int', 'capture', 'Size of each capture file in the evidence ring, in megabytes. The session''s packets are written to a series of files of this size and TShark deletes the oldest, so a long capture cannot fill the disk. Total on disk is this multiplied by the file count. Set either to 0 for a single file that grows without limit.', UTC_TIMESTAMP(6)),
     ('capture.pcap_ring_files', '8', 'int', 'capture', 'How many capture files the evidence ring keeps. Once full, the oldest is deleted as a new one begins. A packet whose file has been recycled can no longer be inspected in detail, and the inspector says so rather than showing something else.', UTC_TIMESTAMP(6)),
     ('capture.domain_ttl_seconds', '600', 'int', 'capture', 'How long an observed domain may explain later traffic to the same address. A name is carried only by a handshake or a DNS answer; every frame after it carries an address alone. Past this age the mapping is dropped rather than trusted, because addresses are reassigned and a stale name is worse than none.', UTC_TIMESTAMP(6)),
@@ -1315,8 +1413,8 @@ VALUES (
     'http', 'PYSHARK',
     'An unusually high rate of HTTP requests was observed from one source toward a web service in the decoded traffic.',
     'High request volume can exhaust application resources even when network bandwidth is fine, because each request may cost database queries or rendering work. It may equally be a crawler, a health check, or a misbehaving client.',
-    '1. Identify the source and the requested resource pattern.\n2. Check the web service''s own access and error logs for the same window.\n3. Confirm the service is still responding to normal users.',
-    '1. Apply per-client request rate limiting at the web server or reverse proxy.\n2. Cache expensive responses.\n3. Review whether the service needs to be reachable from the network the requests came from.',
+    '1. Confirm the source in the web service''s own access log for the same window.\n2. Create a Windows Defender Firewall inbound rule: protocol type Any, remote address set to the source, action Block the connection.\n3. Confirm the service is still responding to normal users.',
+    '1. Where floods come from many addresses, apply per-client request rate limiting at the web server or reverse proxy.\n2. Cache expensive responses.\n3. Review whether the service needs to be reachable from the network the requests came from.',
     '1. Confirm the request rate returns to baseline.\n2. Confirm response times recover in the application''s own monitoring.',
     '', 1, 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
 )
@@ -1488,8 +1586,11 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (25, 'actionable_mitigation', UTC_TIMESTAMP(6)),
     (26, 'peak_not_below_severity', UTC_TIMESTAMP(6)),
     (27, 'severity_matches_peak_rate', UTC_TIMESTAMP(6)),
-    (28, 'snort_alert_peak_pps', UTC_TIMESTAMP(6))
+    (28, 'snort_alert_peak_pps', UTC_TIMESTAMP(6)),
+    (29, 'response_correlation', UTC_TIMESTAMP(6)),
+    (30, 'finding_integrity_seal', UTC_TIMESTAMP(6)),
+    (31, 'alert_integrity_seal', UTC_TIMESTAMP(6))
 ON DUPLICATE KEY UPDATE name = VALUES(name);
 
--- Schema version 28. After applying this file, create the
+-- Schema version 31. After applying this file, create the
 -- first administrator with:  python scripts/create_admin.py

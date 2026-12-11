@@ -46,6 +46,7 @@ from aethra_sec.version import (
     APP_NAME,
     APP_VERSION,
     AUTHORIZED_USE_NOTICE,
+    PROJECT_INFO,
 )
 
 LOGGER = get_logger("ui.login")
@@ -192,10 +193,14 @@ class LoginWindow(tk.Toplevel):
             self._subsystem_dots[key] = dot
 
         footer = ttk.Frame(brand, style="AuthBrand.TFrame", padding=(44, 0))
-        footer.place(relx=0, rely=1.0, y=-40, relwidth=1)
+        footer.place(relx=0, rely=1.0, y=-58, relwidth=1)
         ttk.Label(
             footer, text=f"Version {APP_VERSION}", style="AuthBrandDim.TLabel"
         ).pack(anchor="w")
+        ttk.Label(
+            footer, text=PROJECT_INFO, style="AuthBrandDim.TLabel",
+            wraplength=292, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
 
     # ------------------------------------------------------------------
     def _build_form_panel(self, parent: tk.Misc) -> None:
@@ -247,6 +252,7 @@ class LoginWindow(tk.Toplevel):
         )
         self._username = tk.StringVar()
         self._username_entry, username_box = self._field(form, self._username)
+        self._username_hint = ttk.Label(form, text="", style="AuthFieldHint.TLabel")
 
         # --- password, with a reveal control ------------------------------
         ttk.Label(form, text="PASSWORD", style="AuthLabel.TLabel").pack(
@@ -261,6 +267,8 @@ class LoginWindow(tk.Toplevel):
             command=self._toggle_reveal,
         )
         self._reveal.pack(side="right", padx=(0, 6))
+        self._password_hint = ttk.Label(form, text="", style="AuthFieldHint.TLabel")
+        self._username_box, self._password_box = username_box, password_box
 
         # --- caps lock, remember me --------------------------------------
         self._caps_label = ttk.Label(form, text="", style="AuthNote.TLabel")
@@ -284,6 +292,12 @@ class LoginWindow(tk.Toplevel):
             command=self._submit_login,
         )
         self._submit.pack(fill="x", pady=(22, 0))
+        # Shown only while a sign-in is in flight. Argon2 verification takes a
+        # noticeable fraction of a second by design, and a button that merely
+        # greys out reads as a hang.
+        self._progress = ttk.Progressbar(
+            form, mode="indeterminate", style="Auth.Horizontal.TProgressbar"
+        )
 
         recovery = ttk.Label(
             form, text="I already have a recovery code", style="AuthLink.TLabel"
@@ -320,12 +334,55 @@ class LoginWindow(tk.Toplevel):
             self._username.set(remembered)
             self._password_entry.focus_set()
 
-        for box, entry in ((username_box, self._username_entry),
-                           (password_box, self._password_entry)):
-            entry.bind("<FocusIn>", lambda _e, b=box: b.configure(
-                style="AuthFieldFocus.TFrame"))
-            entry.bind("<FocusOut>", lambda _e, b=box: b.configure(
-                style="AuthField.TFrame"))
+        for which, box, entry in (("username", username_box, self._username_entry),
+                                  ("password", password_box, self._password_entry)):
+            entry.bind("<FocusIn>", lambda _e, w=which, b=box: b.configure(
+                style=self._box_style(w, focused=True)))
+            entry.bind("<FocusOut>", lambda _e, w=which, b=box: b.configure(
+                style=self._box_style(w, focused=False)))
+        # Typing into a field the form flagged as empty clears that flag.
+        self._username.trace_add("write", lambda *_a: self._clear_hint("username"))
+        self._password.trace_add("write", lambda *_a: self._clear_hint("password"))
+
+    def _box_style(self, which: str, *, focused: bool) -> str:
+        """The edge a field wears: red while flagged empty, whatever has focus."""
+        hint = getattr(self, f"_{which}_hint", None)
+        if hint is not None and hint.winfo_ismapped():
+            return "AuthFieldError.TFrame"
+        return "AuthFieldFocus.TFrame" if focused else "AuthField.TFrame"
+
+    def _flag_empty(self, which: str, text: str) -> None:
+        """Mark one empty field: a red edge and a line under it saying what is missing."""
+        box = self._username_box if which == "username" else self._password_box
+        hint = self._username_hint if which == "username" else self._password_hint
+        box.configure(style="AuthFieldError.TFrame")
+        hint.configure(text=text)
+        if not hint.winfo_ismapped():
+            hint.pack(anchor="w", pady=(4, 0), after=box)
+
+    def _clear_hint(self, which: str) -> None:
+        """Remove an empty-field flag once the operator types into it."""
+        hint = getattr(self, f"_{which}_hint", None)
+        box = getattr(self, f"_{which}_box", None)
+        if hint is None or box is None or not hint.winfo_ismapped():
+            return
+        hint.pack_forget()
+        box.configure(style=self._box_style(which, focused=self.focus_get() is getattr(self, f"_{which}_entry", None)))
+
+    def _set_busy(self, busy: bool) -> None:
+        """Lock the form while a sign-in is in flight, and show that it is."""
+        self._busy = busy
+        state = ["disabled"] if busy else ["!disabled"]
+        self._submit.state(state)
+        self._submit.configure(text="Signing in…" if busy else "Sign in")
+        for entry in (self._username_entry, self._password_entry):
+            entry.state(state)
+        if busy:
+            self._progress.pack(fill="x", pady=(0, 0), after=self._submit)
+            self._progress.start(12)
+        else:
+            self._progress.stop()
+            self._progress.pack_forget()
 
     def _field(
         self, parent: tk.Misc, variable: tk.StringVar, *, secret: bool = False
@@ -360,7 +417,9 @@ class LoginWindow(tk.Toplevel):
     def _centre(self) -> None:
         """Centre the window on screen."""
         self.update_idletasks()
-        width, height = 1000, 660
+        # 700 tall: the per-field hints and the project line need the room,
+        # and at 660 the authorisation notice at the foot was clipped.
+        width, height = 1000, 700
         screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
         # Never open larger than the display it is opening on.
         width = min(width, max(720, screen_w - 80))
@@ -446,21 +505,24 @@ class LoginWindow(tk.Toplevel):
         password = self._password.get()
 
         if not username or not password:
-            self._fail("Enter your username and password.")
+            # Which field is missing is the operator's own input, so naming it
+            # discloses nothing about any account.
+            if not username:
+                self._flag_empty("username", "Enter your username.")
+            if not password:
+                self._flag_empty("password", "Enter your password.")
+            self._show_message("Enter your username and password.", PALETTE.critical)
+            (self._username_entry if not username else self._password_entry).focus_set()
             return
 
-        self._busy = True
-        self._submit.state(["disabled"])
-        self._submit.configure(text="Signing in…")
+        self._set_busy(True)
         self._show_message("")
 
         def work() -> object:
             return authentication.login(username, password)
 
         def done(result: object) -> None:
-            self._busy = False
-            self._submit.state(["!disabled"])
-            self._submit.configure(text="Sign in")
+            self._set_busy(False)
             login_result = result  # type: ignore[assignment]
             session = getattr(login_result, "session", None)
             if session is None:
@@ -471,9 +533,7 @@ class LoginWindow(tk.Toplevel):
             self._on_success(session)
 
         def failed(message: str) -> None:
-            self._busy = False
-            self._submit.state(["!disabled"])
-            self._submit.configure(text="Sign in")
+            self._set_busy(False)
             self._password.set("")
             self._fail(message)
             # A refusal may have been the one that triggered a lock, so the

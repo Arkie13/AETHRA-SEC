@@ -118,7 +118,11 @@ class TestSignIn:
     def test_the_button_reports_that_it_is_working(self) -> None:
         """Argon2 is deliberately slow; a dead button reads as a hang."""
         source = inspect.getsource(login_module.LoginWindow._submit_login)
-        assert 'configure(text="Signing in' in source
+        # The busy state (label, locked inputs, progress bar) moved into
+        # _set_busy in the Major Improvement login redesign.
+        assert "self._set_busy(True)" in source
+        busy = inspect.getsource(login_module.LoginWindow._set_busy)
+        assert '"Signing in' in busy and "self._progress.start" in busy
 
     def test_the_message_band_hides_when_it_has_nothing_to_say(self) -> None:
         """An empty red panel above the form is noise."""

@@ -1108,9 +1108,14 @@ class NmapService:
         return self._scans.search_findings(**filters)
 
     def resolve_finding(self, session: Session, finding_id: int) -> None:
-        """Mark a finding as resolved (evidence retained, never deleted)."""
+        """Mark a finding as resolved (evidence retained, never deleted).
+
+        Resolving changes what the inventory reports as exposed, so it needs
+        ``finding.manage`` - an administrator permission - not the
+        ``scan.view`` that lets a standard user read the findings.
+        """
         live = self._access.require(
-            session, Permission.SCAN_VIEW, target=str(finding_id)
+            session, Permission.FINDING_MANAGE, target=str(finding_id)
         )
         self._scans.resolve_finding(finding_id)
         self._audit.record(

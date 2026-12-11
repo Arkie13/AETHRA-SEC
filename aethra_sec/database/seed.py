@@ -429,14 +429,15 @@ _MITIGATIONS: tuple[dict[str, Any], ...] = (
             "check, or a misbehaving client."
         ),
         "immediate": (
-            "1. Identify the source and the requested resource pattern.\n"
-            "2. Check the web service's own access and error logs for the same "
-            "window.\n"
+            "1. Confirm the source in the web service's own access log for the "
+            "same window.\n"
+            "2. Create a Windows Defender Firewall inbound rule: protocol type "
+            "Any, remote address set to the source, action Block the connection.\n"
             "3. Confirm the service is still responding to normal users."
         ),
         "long_term": (
-            "1. Apply per-client request rate limiting at the web server or "
-            "reverse proxy.\n"
+            "1. Where floods come from many addresses, apply per-client request "
+            "rate limiting at the web server or reverse proxy.\n"
             "2. Cache expensive responses.\n"
             "3. Review whether the service needs to be reachable from the "
             "network the requests came from."

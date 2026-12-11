@@ -50,11 +50,21 @@ class DatabaseSettings:
     password: str = ""
     pool_size: int = 8
     connect_timeout: int = 10
+    #: CA certificate that signed the server's TLS certificate. When set, every
+    #: connection (and mysqldump) is encrypted and the server certificate is
+    #: verified against it; when empty, connections are made as before.
+    ssl_ca: str = ""
 
     @property
     def is_configured(self) -> bool:
         """True when enough information exists to attempt a connection."""
         return bool(self.host and self.database and self.user)
+
+    def ssl_options(self) -> dict[str, object]:
+        """Keyword arguments for ``mysql.connector.connect`` that enable TLS."""
+        if not self.ssl_ca:
+            return {}
+        return {"ssl_ca": self.ssl_ca, "ssl_verify_cert": True, "ssl_disabled": False}
 
     def redacted(self) -> dict[str, object]:
         """Connection description safe for diagnostics display and logging."""
@@ -66,6 +76,7 @@ class DatabaseSettings:
             "password": "(set)" if self.password else "(not set)",
             "pool_size": self.pool_size,
             "connect_timeout": self.connect_timeout,
+            "tls": "on (CA verified)" if self.ssl_ca else "off",
         }
 
 
@@ -277,6 +288,7 @@ def load_settings(env_file: Path | None = None) -> AppSettings:
             password=env_str("AETHRA_DB_PASSWORD"),
             pool_size=max(1, min(32, env_int("AETHRA_DB_POOL_SIZE", 8))),
             connect_timeout=max(1, env_int("AETHRA_DB_CONNECT_TIMEOUT", 10)),
+            ssl_ca=env_str("AETHRA_DB_SSL_CA", ""),
         ),
         tools=ToolSettings(
             nmap_path=env_path("AETHRA_NMAP_PATH"),

@@ -111,12 +111,108 @@ ALERT_COLUMNS = (
     Column("last_seen", "Last seen", width=120),
     Column("duration", "Observed for", width=130),
     Column("episode", "Episode", width=96, anchor="center"),
+    # What came back from the target, and whether a mitigation has been
+    # recorded and verified (Major Improvement, Parts 1 and 4). Evidence
+    # beside the detection - the detection itself is never hidden or
+    # downgraded because nothing answered it.
+    Column("response", "Response", width=190),
+    Column("reqresp", "Req / ans / unans", width=260, anchor="e"),
+    Column("mitigation", "Mitigation", width=170),
     Column("status", "Status", width=95, colour_by="status"),
     Column("evaluation", "Evaluation", width=120),
 )
 
 
 LOGGER = get_logger("ui.screens.alerts")
+
+#: Shown where a detection has no response record: it predates response
+#: tracking, or capture was not running the correlator when it was stored.
+NO_RESPONSE_RECORD = "Not recorded"
+
+
+def _response_cells(evidence: Any) -> dict[str, str]:
+    """Response, request counts and mitigation cells for one AETHRA-SEC row."""
+    observation = getattr(evidence, "observation", None) if evidence is not None else None
+    action = getattr(evidence, "action", None) if evidence is not None else None
+    if observation is None:
+        response, counts = NO_RESPONSE_RECORD, "-"
+    else:
+        response = observation.observation_status
+        answered = observation.responses + observation.error_responses
+        counts = f"{observation.requests:,} / {answered:,} / {observation.unmatched:,}"
+        # Plain UDP has no request to count: show the packets seen, marked as
+        # packets, and n/a where a request would have to be judged unanswered.
+        unjudged = getattr(observation, "unknown_packets", 0)
+        if unjudged and not observation.requests:
+            counts = f"{unjudged:,} pkts / {answered:,} / n/a"
+        elif unjudged:
+            counts += f" + {unjudged:,} pkts not judgeable"
+    mitigation = action.status if action is not None else "MITIGATION RECOMMENDED"
+    return {"response": response, "reqresp": counts, "mitigation": mitigation}
+
+
+def _response_section(anomaly: Any, evidence: Any) -> DetailSection:
+    """Request/response, firewall and mitigation evidence for one detection.
+
+    A pure function of the stored records, so it can be tested without a
+    window. Absent values are said to be absent.
+    """
+    rows: list[tuple[str, str]] = [
+        ("Detection source", f"AETHRA-SEC rule {anomaly.rule_id} (PyShark/TShark live capture)"),
+        ("Episode ID", f"detection {anomaly.id}"),
+        ("Attack ID", f"attack {anomaly.incident_id}" if anomaly.incident_id else "Not correlated into an attack"),
+    ]
+    observation = getattr(evidence, "observation", None) if evidence is not None else None
+    if observation is None:
+        rows.append(("Response evidence", NO_RESPONSE_RECORD + " - this detection predates "
+                     "response tracking, or the correlator was not running when it was stored."))
+    else:
+        local = observation.responder_is_local
+        rows += [
+            ("Traffic observation status", observation.observation_status),
+            ("Requests observed", f"{observation.requests:,}"),
+            ("Responses / replies", f"{observation.responses:,}"),
+            ("Error responses", f"{observation.error_responses:,}"),
+            ("No corresponding response", f"{observation.unmatched:,}"),
+            ("Not judgeable (e.g. plain UDP)", f"{observation.unknown_packets:,}"),
+            ("Target is this host", "Unknown" if local is None else ("Yes" if local else "No")),
+            ("Counted from", _stamp(observation.counted_from) if observation.counted_from else "N/A"),
+            ("Last request", _stamp(observation.last_request_at) if observation.last_request_at else "N/A"),
+            ("Last response", _stamp(observation.last_response_at) if observation.last_response_at else "None observed"),
+        ]
+    firewall = getattr(evidence, "firewall", None) if evidence is not None else None
+    rows.append(("Firewall block status", getattr(evidence, "firewall_display", "Firewall block status: UNVERIFIED").split(": ", 1)[-1]))
+    if firewall is not None:
+        rows.append(("Firewall evidence read", _stamp(firewall.collected_at) if firewall.collected_at else "N/A"))
+        rows.append(("Matching block rule", firewall.matching_rules or "None"))
+    action = getattr(evidence, "action", None) if evidence is not None else None
+    if action is None:
+        rows.append(("Mitigation status", "MITIGATION RECOMMENDED - none recorded as applied"))
+    else:
+        rows += [
+            ("Mitigation status", action.status),
+            ("Applied at (operator)", _stamp(action.applied_at) if action.applied_at else "N/A"),
+            ("Method", action.method.replace("_", " ").title()),
+            ("Rule / change", action.rule_name or "Not stated"),
+            ("Recorded by", f"user {action.recorded_by}" if action.recorded_by else "Not recorded"),
+            ("After mitigation", (
+                f"{action.post_requests:,} request(s), {action.post_responses or 0:,} answered, "
+                f"{action.post_unmatched or 0:,} unanswered"
+                if action.post_requests is not None else "No traffic evaluated yet"
+            )),
+            ("Verification", action.status_detail or "-"),
+            ("Verified at", _stamp(action.verified_at) if action.verified_at else "Not verified"),
+        ]
+    body = (
+        "AETHRA-SEC captures at the network adapter, below the Windows firewall, so "
+        "blocked packets are still observed and the detection stays active. What "
+        "changes when a block works is the other half: no replies. A missing reply "
+        "alone is not a confirmed block - only the firewall's own drop log or audit "
+        "events confirm one. AETHRA-SEC never changes the firewall."
+    )
+    if firewall is not None and firewall.detail:
+        body += "\n\nFirewall evidence sources:\n" + firewall.detail
+    return DetailSection("RESPONSE, FIREWALL AND MITIGATION EVIDENCE", rows=rows, body=body)
 
 #: Severities the strip has a cell for. INFO folds into LOW, which is what the
 #: cell's own tooltip promises; anything else is counted apart rather than
@@ -1695,6 +1791,8 @@ class AlertsScreen(Screen):
         # Snort's own workflow queue, which anomalies are not part of.
         snort_queue_only = self._status_var.get() != "All"
         snort_view = self._source_var.get() == SOURCE_SNORT
+        verifier = getattr(self.context, "response_verification", None)
+        side: dict[str, Any] = {}
 
         def work() -> tuple[
             list[SnortAlert], list[TrafficAnomaly], dict[str, int],
@@ -1739,6 +1837,15 @@ class AlertsScreen(Screen):
             # A real pps for every detection that does not store one, measured
             # here on the worker so the Tk thread never waits on it.
             rates = _measure_rates(dashboard, alerts, anomalies)
+            # Response evidence rides beside the result rather than in it, so
+            # the four-part result every caller unpacks keeps its shape.
+            if verifier is not None and anomalies:
+                try:
+                    side["evidence"] = verifier.evidence_for_many(
+                        [a.id for a in anomalies if a.id is not None]
+                    )
+                except Exception:  # noqa: BLE001 - evidence must not hide detections
+                    LOGGER.exception("Could not load response evidence for the alert list.")
             return alerts, anomalies, totals, rates
 
         self._load_running = True
@@ -1752,6 +1859,7 @@ class AlertsScreen(Screen):
 
         def applied(result: Any) -> None:
             try:
+                self._evidence = side.get("evidence", {})
                 self._apply(result)
             finally:
                 finished()
@@ -1883,6 +1991,7 @@ class AlertsScreen(Screen):
                         if measurement_count(anomaly)[0] is not None else "-"
                     ),
                     **_episode_cells(anomaly, _episode_timeout(self)),
+                    **_response_cells(getattr(self, "_evidence", {}).get(anomaly.id)),
                     # Anomalies carry no Snort workflow status. Saying so is
                     # more honest than borrowing a status they do not have.
                     "status": "-",
@@ -2117,7 +2226,9 @@ class AlertsScreen(Screen):
         snort = self.context.snort
         session = self.session
 
-        def work() -> tuple[Any, Any]:
+        verifier = getattr(self.context, "response_verification", None)
+
+        def work() -> tuple[Any, Any, Any]:
             match = None
             if mitigation is not None:
                 try:
@@ -2132,13 +2243,19 @@ class AlertsScreen(Screen):
                     )
                 except Exception as exc:  # noqa: BLE001 - shown in the dialog
                     evidence = exc
-            return match, evidence
+            response = None
+            if verifier is not None and anomaly.id:
+                try:
+                    response = verifier.evidence_for(int(anomaly.id))
+                except Exception:  # noqa: BLE001 - the section says it is absent
+                    LOGGER.exception("Could not load response evidence for %s.", anomaly.id)
+            return match, evidence, response
 
         self.status("Loading detection detail...")
         self.run_async(
             work,
             lambda result: self._render_anomaly_detail(
-                anomaly, result[0], snort_evidence=result[1]
+                anomaly, result[0], snort_evidence=result[1], response_evidence=result[2]
             ),
             name="detection-detail",
         )
@@ -2381,7 +2498,7 @@ class AlertsScreen(Screen):
 
     def _render_anomaly_detail(
         self, anomaly: TrafficAnomaly, match: MitigationMatch | None,
-        snort_evidence: Any = None,
+        snort_evidence: Any = None, response_evidence: Any = None,
     ) -> None:
         """Everything stored about one AETHRA-SEC detection, plus its guidance.
 
@@ -2442,7 +2559,19 @@ class AlertsScreen(Screen):
         if related is not None:
             sections.insert(4, related)
         sections.insert(4, snort_evidence_section(anomaly, snort_evidence))
+        sections.insert(4, _response_section(anomaly, response_evidence))
         actions, holder = self._mitigation_actions(match)
+        if (
+            getattr(self.context, "response_verification", None) is not None
+            and self.can(Permission.ALERT_MANAGE)
+        ):
+            def record() -> None:
+                dialog = holder.get("dialog")
+                if dialog is not None:
+                    dialog.cancel()
+                self._record_mitigation(anomaly)
+
+            actions = [*actions, ("Record mitigation applied", record)]
         dialog = DetailDialog(
             self, f"Detection {anomaly.id} - {anomaly.title}",
             rows=[], sections=sections, actions=actions, fonts=self.fonts,
@@ -2451,6 +2580,65 @@ class AlertsScreen(Screen):
         holder["dialog"] = dialog
         self.status(_detail_status(match))
         dialog.show()
+
+    def _record_mitigation(self, anomaly: TrafficAnomaly) -> None:
+        """Record that the operator applied a mitigation outside AETHRA-SEC.
+
+        Nothing is changed on the firewall. The record starts verification:
+        the capture's request/response counts after this moment, and the
+        firewall's own evidence where it can be read.
+        """
+        from aethra_sec.services.response_verification import MITIGATION_METHODS
+
+        verifier = getattr(self.context, "response_verification", None)
+        session = self.session
+        if verifier is None or session is None:
+            return
+        labels = [label for _key, label in MITIGATION_METHODS]
+
+        def validate(values: dict[str, Any]) -> str:
+            raw = str(values.get("minutes_ago", "0")).strip() or "0"
+            if not raw.isdigit() or int(raw) > 1440:
+                return "Minutes ago must be a whole number from 0 to 1440."
+            return ""
+
+        values = FormDialog(
+            self, f"Record mitigation for detection {anomaly.id}",
+            [
+                FormField("method", "Method", kind="choice", value=labels[0], options=labels, required=True),
+                FormField("rule_name", "Rule or change name", help_text=(
+                    "For a Windows Firewall rule, its display name - AETHRA-SEC reads that "
+                    "rule back (read-only) as evidence."
+                )),
+                FormField("minutes_ago", "Applied minutes ago", value="0", help_text=(
+                    "0 if you applied it just now. Traffic after this moment is what is verified."
+                )),
+                FormField("note", "Note", kind="multiline"),
+            ],
+            fonts=self.fonts, submit_label="Record",
+            intro=(
+                f"Source {anomaly.src_ip} -> {anomaly.dst_ip or 'any'} ({anomaly.protocol or anomaly.rule_id}). "
+                "AETHRA-SEC does not apply or change any firewall rule. This records that you "
+                "did, and then checks whether replies stop and whether the firewall logs drops."
+            ),
+            validator=validate,
+        ).show()
+        if not values:
+            return
+        method = next(key for key, label in MITIGATION_METHODS if label == values["method"])
+        applied = utcnow() - timedelta(minutes=int(values.get("minutes_ago") or 0))
+        self.run_async(
+            lambda: verifier.record_mitigation(
+                session, anomaly, method=method, rule_name=values.get("rule_name", ""),
+                note=values.get("note", ""), applied_at=applied,
+            ),
+            lambda action_id: (
+                self.status(f"Mitigation recorded (record {action_id}); verification has started."),
+                self.refresh(),
+            ),
+            lambda message: self.show_error_message(message),
+            name="record-mitigation",
+        )
 
     # ------------------------------------------------------------------
     # Busy state

@@ -393,8 +393,9 @@ class TestDisplayViews:
     def test_the_required_views_are_offered(self) -> None:
         """All, Incoming, Outgoing, Transit; HTTP, HTTPS, Web, TCP, UDP, ICMP, DNS, ARP."""
         assert {key for key, _label in DIRECTION_BUTTONS} == {"", "INCOMING", "OUTGOING", "TRANSIT"}
+        # OTHER added by the Major Improvement (Part 3 "other" protocol filter).
         assert {key for key, _label in PROTOCOL_BUTTONS} == {
-            "HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP",
+            "HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP", "OTHER",
         }
 
     def test_all_traffic_admits_everything(self) -> None:

@@ -59,6 +59,61 @@ LOGGER = get_logger("services.snort")
 
 SNORT_UNAVAILABLE_TEXT = "Snort unavailable"
 
+#: Seconds between checks that the Snort engine itself is alive (risk R-11).
+ENGINE_CHECK_SECONDS = 30.0
+
+#: Transports whose sensor runs on this computer, so its process can be seen.
+#: A tcp or syslog sensor may run on another machine and is not checked.
+LOCAL_ENGINE_TRANSPORTS = ("file", "unixsock")
+
+
+def probe_snort_engine(timeout: float = 8.0) -> tuple[bool | None, str]:
+    """Check whether a Snort engine process is running on this computer.
+
+    The alert-file reader can be healthy while Snort itself has stopped, in
+    which case no alert can ever arrive (risk R-11). Snort is looked for as a
+    Windows process and, when WSL is installed, inside WSL.
+
+    Returns:
+        ``(True, detail)`` when running, ``(False, detail)`` when not, and
+        ``(None, detail)`` when the check could not be completed in time.
+    """
+    import shutil
+    import subprocess
+
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "name"]):
+            if (proc.info.get("name") or "").lower() in ("snort", "snort.exe"):
+                return True, f"Snort engine running (process {proc.info['pid']})."
+    except Exception:  # noqa: BLE001 - fall through to the WSL check
+        LOGGER.debug("Process list unavailable for the Snort check.", exc_info=True)
+
+    wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+    if not wsl:
+        return False, "no Snort process is running on this computer"
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [wsl, "-e", "pgrep", "-x", "snort"],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return None, "WSL did not answer in time, so the Snort engine could not be checked"
+    except OSError as exc:
+        return False, f"the Snort engine could not be checked ({exc})"
+    if done.returncode == 0:
+        return True, "Snort engine running inside WSL."
+    if done.returncode == 1:
+        return False, "Snort is not running inside WSL"
+    raw = done.stdout + done.stderr
+    text = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode(errors="ignore")
+    first = next((line.strip() for line in text.splitlines() if line.strip()), f"exit code {done.returncode}")
+    return False, f"WSL, where Snort runs, is not available ({first})"
+
 
 class SnortService:
     """Ingests, normalises and stores real Snort alerts."""
@@ -74,8 +129,13 @@ class SnortService:
         snort_settings: SnortSettings,
         tools: ToolSettings,
         risk_engine: RiskEngine | None = None,
+        engine_probe: "Callable[[], tuple[bool | None, str]] | None" = probe_snort_engine,
     ) -> None:
-        """Wire the service to its collaborators."""
+        """Wire the service to its collaborators.
+
+        ``engine_probe`` checks that the Snort engine itself is alive; ``None``
+        turns the check off (tests, or a sensor on another machine).
+        """
         self._alerts = alerts
         self._hosts = hosts
         self._settings = settings
@@ -100,6 +160,61 @@ class SnortService:
         #: the application once capture exists; ``None`` leaves Snort's own
         #: priority as the grade.
         self._rate_probe: Callable[[str, str | None], float | None] | None = None
+        #: Liveness of the Snort engine (R-11): None until first checked.
+        self._engine_probe = engine_probe
+        self._engine_running: bool | None = None
+        self._engine_detail = ""
+        self._engine_stop = threading.Event()
+        self._engine_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # Engine liveness (R-11)
+    # ------------------------------------------------------------------
+    def _start_engine_watch(self) -> None:
+        """Start checking the Snort engine in the background (never on the UI thread)."""
+        if self._engine_probe is None or self._config.transport not in LOCAL_ENGINE_TRANSPORTS:
+            return
+        if self._engine_thread is not None and self._engine_thread.is_alive():
+            return
+        self._engine_stop.clear()
+        self._engine_thread = threading.Thread(
+            target=self._watch_engine, name="snort-engine-watch", daemon=True
+        )
+        self._engine_thread.start()
+
+    def check_engine_now(self) -> tuple[bool | None, str]:
+        """Run one engine check, record the result, and report any change."""
+        if self._engine_probe is None:
+            return None, ""
+        try:
+            running, detail = self._engine_probe()
+        except Exception as exc:  # noqa: BLE001 - a failed check is reported, not raised
+            running, detail = None, f"the Snort engine check failed ({exc})"
+        with self._lock:
+            previous = self._engine_running
+            if running is not None:
+                self._engine_running = running
+            self._engine_detail = detail
+        if running is False and previous is not False:
+            self._record_offline(
+                f"Snort engine not running: {detail}. The alert reader is running, but no Snort "
+                "alert can arrive until Snort is started."
+            )
+        elif running is True and previous is False:
+            self._audit.record(
+                AuditAction.SNORT_CONNECTED,
+                category=AuditCategory.DETECTION,
+                target_type="snort",
+                target_id=self._config.transport,
+                detail=f"Snort engine running again: {detail}",
+            )
+            self._publish_status(ServiceState.RUNNING, f"Snort engine running again: {detail}")
+        return running, detail
+
+    def _watch_engine(self) -> None:
+        while not self._engine_stop.is_set():
+            self.check_engine_now()
+            self._engine_stop.wait(ENGINE_CHECK_SECONDS)
 
     def set_rate_probe(
         self, probe: "Callable[[str, str | None], float | None] | None"
@@ -204,10 +319,12 @@ class SnortService:
             f"Snort alert ingest active ({self._config.describe()}).",
         )
         LOGGER.info("Snort ingest started: %s", self._config.describe())
+        self._start_engine_watch()
         return True
 
     def stop(self, reason: str = "application shutdown") -> None:
         """Stop the transport and record the disconnection."""
+        self._engine_stop.set()
         with self._lock:
             transport = self._transport
             self._transport = None
@@ -254,16 +371,28 @@ class SnortService:
             )
 
         state = transport.status
+        with self._lock:
+            engine_running, engine_detail = self._engine_running, self._engine_detail
+        reader_ok = bool(state.connected and transport.is_running)
+        detail = state.detail
+        if reader_ok and engine_running is False:
+            # The reader alone is not Snort (R-11): say plainly that nothing can arrive.
+            detail = (
+                f"Snort engine not running: {engine_detail}. The alert reader ({state.endpoint}) "
+                "is running, but no Snort alert can arrive until Snort is started."
+            )
         return SnortStatus(
             transport=self._config.transport,
             endpoint=state.endpoint,
-            is_connected=bool(state.connected and transport.is_running),
+            is_connected=reader_ok and engine_running is not False,
             started_at=state.started_at,
             last_alert_at=state.last_alert_at,
             alerts_received=state.alerts_received,
             parse_failures=state.parse_failures,
             last_error=state.last_error or self._last_error,
-            detail=state.detail,
+            detail=detail,
+            engine_running=engine_running,
+            engine_detail=engine_detail,
         )
 
     def executable_status(self) -> tuple[bool, str]:

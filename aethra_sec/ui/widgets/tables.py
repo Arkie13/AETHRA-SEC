@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Sequence
 from aethra_sec.ui.theme import (
     ICONS,
     PALETTE,
+    response_colour,
     security_colour,
     severity_colour,
     severity_glyph,
@@ -603,6 +604,37 @@ class DataTable(ttk.Frame):
         self._rendered = index
         self._update_counter(self.visible_count)
 
+    def update_rows(self, key: str, changes: dict[Any, dict[str, Any]]) -> int:
+        """Change cells of rows whose ``key`` value is in ``changes``.
+
+        Costs one pass over the held rows (bounded by the row cap) and one
+        Treeview ``item`` call per changed, rendered row - never a redraw.
+        Returns how many rows changed.
+        """
+        if not changes:
+            return 0
+        changed = 0
+        for row_id in self._order:
+            row = self._rows.get(row_id)
+            if row is None:
+                continue
+            update = changes.get(row.get(key))
+            if not update:
+                continue
+            row.update(update)
+            changed += 1
+            try:
+                if self.tree.exists(row_id):
+                    values = [self._cell(row, column) for column in self._columns]
+                    tags = [t for t in self.tree.item(row_id, "tags") if not str(t).startswith("sev_")]
+                    colour_tag = self._colour_tag(row)
+                    if colour_tag:
+                        tags.insert(0, colour_tag)
+                    self.tree.item(row_id, values=values, tags=tuple(tags))
+            except tk.TclError:  # pragma: no cover - widget torn down
+                continue
+        return changed
+
     def _append(self, row: dict[str, Any]) -> str:
         """Store a row without re-rendering."""
         self._next_id += 1
@@ -871,6 +903,7 @@ class DataTable(ttk.Frame):
                 "state": state_colour,
                 "status": status_colour,
                 "security": security_colour,
+                "response": response_colour,
             }[column.colour_by](value)
             if colour == PALETTE.text:
                 # security_colour's "no claim" answer. Left untagged so the

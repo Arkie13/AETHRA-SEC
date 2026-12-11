@@ -255,6 +255,44 @@ def tls_present(packet: Any) -> bool:
     return tls_layer_in_chain(_layers(packet)) or _tls_column(packet)
 
 
+#: ``packet.type`` keywords: each packet type, plus the groups the Live
+#: Monitoring buttons use. A connection initiation is a request and a reset or
+#: an ICMP error is a response, because that is what they are to the sender.
+_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "REQUEST": ("request",),
+    "CONNECTION INITIATION": ("initiation", "request"),
+    "RESPONSE": ("response",),
+    "CONNECTION ACCEPTANCE": ("acceptance", "response"),
+    "CONNECTION RESET": ("reset", "response"),
+    "ERROR RESPONSE": ("error", "response"),
+    "REPLY": ("reply",),
+    "CONNECTION TERMINATION": ("termination", "other"),
+    "ACKNOWLEDGEMENT": ("ack", "other"),
+    "OTHER": ("other",),
+    "UNKNOWN": ("unknown",),
+}
+
+#: ``packet.response`` keywords, from the correlation written onto a packet.
+_RESPONSE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "AWAITING RESPONSE": ("awaiting",),
+    "RESPONSE OBSERVED": ("answered",),
+    "NO RESPONSE OBSERVED": ("unmatched",),
+    "RESPONSE TO OBSERVED REQUEST": ("matched",),
+    "NO OBSERVED REQUEST": ("no_request",),
+    "ERROR RESPONSE": ("error",),
+    "NOT CORRELATED": ("not_correlated",),
+    "NOT APPLICABLE": ("not_applicable",),
+}
+
+
+def _packet_type(packet: Any) -> tuple[Any, ...]:
+    return _TYPE_KEYWORDS.get(getattr(packet, "packet_type", "") or "", ())
+
+
+def _packet_response(packet: Any) -> tuple[Any, ...]:
+    return _RESPONSE_KEYWORDS.get(getattr(packet, "correlation", "") or "", ())
+
+
 def _direction(packet: Any) -> tuple[Any, ...]:
     return ((getattr(packet, "direction", "") or "UNKNOWN").lower(),)
 
@@ -313,6 +351,8 @@ _FIELD_LIST: tuple[FieldSpec, ...] = (
     FieldSpec("tls.handshake.version", "uint", _scoped(_TLS, "tls_handshake_version"), "TLS handshake legacy version"),
     FieldSpec("tls.handshake.extensions.supported_version", "uint", _scoped(_TLS, "tls_supported_version"), "TLS supported_versions extension (first value)"),
     FieldSpec("direction", "direction", _direction, "AETHRA-SEC: incoming, outgoing, transit, broadcast, local, unknown"),
+    FieldSpec("packet.type", "text", _packet_type, "AETHRA-SEC: request, response, reply, error, initiation, acceptance, reset, termination, ack, other, unknown"),
+    FieldSpec("packet.response", "text", _packet_response, "AETHRA-SEC: awaiting, answered, unmatched, matched, no_request, error, not_correlated, not_applicable"),
 )
 
 FIELDS: dict[str, FieldSpec] = {spec.name: spec for spec in _FIELD_LIST}
@@ -887,10 +927,29 @@ PROTOCOL_PRESETS: tuple[Preset, ...] = (
     Preset("ICMP", "ICMP", "icmp || icmpv6", "No ICMP traffic captured."),
     Preset("DNS", "DNS", "dns", "No DNS traffic captured."),
     Preset("ARP", "ARP", "arp", "No ARP traffic captured."),
+    Preset(
+        "OTHER", "Other protocols", "!(tcp || udp || icmp || icmpv6 || arp)",
+        "No traffic outside TCP, UDP, ICMP and ARP captured.",
+    ),
+)
+
+#: Request/response views (Major Improvement, Part 3). Each is one expression
+#: over the classification written onto every packet by the capture worker.
+CLASS_PRESETS: tuple[Preset, ...] = (
+    Preset("REQUESTS", "Requests", "packet.type == request",
+           "No requests captured (echo requests, SYNs, DNS queries, HTTP requests, ARP requests)."),
+    Preset("RESPONSES", "Responses", "packet.type == response",
+           "No responses captured (SYN-ACK, RST, ICMP errors, DNS and HTTP responses)."),
+    Preset("REPLIES", "Replies", "packet.type == reply", "No replies captured (ICMP echo, ARP)."),
+    Preset("UNMATCHED", "Unmatched", "packet.response == unmatched",
+           "No request has gone unanswered past its timeout."),
+    Preset("UNKNOWN", "Unknown", "packet.type == unknown",
+           "No packets whose role could not be determined."),
 )
 
 DIRECTION_BY_KEY: dict[str, Preset] = {preset.key: preset for preset in DIRECTION_PRESETS}
 PROTOCOL_BY_KEY: dict[str, Preset] = {preset.key: preset for preset in PROTOCOL_PRESETS}
+CLASS_BY_KEY: dict[str, Preset] = {preset.key: preset for preset in CLASS_PRESETS}
 
 #: Where an IP or port search applies.
 SCOPES: tuple[str, ...] = ("either", "source", "destination")
@@ -909,12 +968,14 @@ class FilterRequest:
     port: str = ""
     port_scope: str = "either"
     expression: str = ""
+    #: A request/response view key from :data:`CLASS_PRESETS`, or "".
+    packet_class: str = ""
 
     @property
     def is_empty(self) -> bool:
         """True when nothing narrows the view."""
         return not (
-            self.direction or self.protocol or self.ip.strip()
+            self.direction or self.protocol or self.packet_class or self.ip.strip()
             or self.port.strip() or self.expression.strip()
         )
 
@@ -983,6 +1044,14 @@ def compose_filter(request: FilterRequest) -> ComposedFilter:
         parts.append(direction.expression)
         labels.append(direction.label)
 
+    packet_class = None
+    if request.packet_class:
+        packet_class = CLASS_BY_KEY.get(request.packet_class)
+        if packet_class is None:
+            raise FilterSyntaxError(f"Unknown request/response view '{request.packet_class}'.")
+        parts.append(packet_class.expression)
+        labels.append(packet_class.label)
+
     ip_value = ""
     ip_text = request.ip.strip()
     if ip_text:
@@ -1036,7 +1105,12 @@ def compose_filter(request: FilterRequest) -> ComposedFilter:
         empty_text = direction.empty_text
     else:
         empty_text = "No captured packets match the display filter." if expression else ""
-    if expression and (ip_text or port_text or typed) and (protocol or direction):
+    if packet_class is not None:
+        empty_text = (
+            packet_class.empty_text if not (protocol or direction)
+            else "No captured packets match the display filter."
+        )
+    if expression and (ip_text or port_text or typed) and (protocol or direction or packet_class):
         empty_text = "No captured packets match the display filter."
 
     return ComposedFilter(

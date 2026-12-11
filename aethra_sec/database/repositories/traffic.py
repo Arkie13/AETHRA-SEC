@@ -48,9 +48,13 @@ _SELECT = (
 _INSERT = (
     "INSERT INTO traffic_records (captured_at, interface, src_ip, dst_ip, "
     "src_port, dst_port, protocol, app_protocol, length, ttl, tcp_flags, "
-    "src_mac, dst_mac, info) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "src_mac, dst_mac, info, packet_type) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
+
+#: Columns before ``packet_type`` was recorded. A row of this length gets
+#: NULL for it: unknown, never a default type.
+_LEGACY_ROW_LENGTH = 14
 
 
 class TrafficRepository(Repository):
@@ -82,7 +86,9 @@ class TrafficRepository(Repository):
     # ------------------------------------------------------------------
     def insert_batch(self, rows: Iterable[Sequence[Any]]) -> int:
         """Batch-insert packet metadata rows produced by the capture worker."""
-        payload = list(rows)
+        payload = [
+            (*row, None) if len(row) == _LEGACY_ROW_LENGTH else tuple(row) for row in rows
+        ]
         if not payload:
             return 0
         return self.db.execute_many(_INSERT, payload)

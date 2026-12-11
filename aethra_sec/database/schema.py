@@ -381,6 +381,7 @@ CREATE TABLE IF NOT EXISTS scan_findings (
     source                  VARCHAR(16)  NOT NULL DEFAULT 'NMAP',
     resolved_at             DATETIME(6)  NULL,
     created_at              DATETIME(6)  NOT NULL,
+    integrity_seal          CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_findings_scan (scan_id),
     KEY ix_findings_host (host_id),
@@ -437,6 +438,9 @@ CREATE TABLE IF NOT EXISTS traffic_records (
     src_mac         VARCHAR(17)  NOT NULL DEFAULT '',
     dst_mac         VARCHAR(17)  NOT NULL DEFAULT '',
     info            VARCHAR(255) NOT NULL DEFAULT '',
+    -- Request/response role (analytics.packet_classification). NULL on rows
+    -- stored before it was recorded: unknown, not "none".
+    packet_type     VARCHAR(24)  NULL,
     PRIMARY KEY (id),
     KEY ix_traffic_captured (captured_at),
     KEY ix_traffic_src (src_ip, captured_at),
@@ -508,6 +512,7 @@ CREATE TABLE IF NOT EXISTS snort_alerts (
     last_alert_time     DATETIME(6)  NULL,
     peak_pps            DECIMAL(14,1) NULL,
     created_at          DATETIME(6)  NOT NULL,
+    integrity_seal      CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_alerts_time (alert_time),
     KEY ix_alerts_last_alert (last_alert_time),
@@ -567,6 +572,7 @@ CREATE TABLE IF NOT EXISTS traffic_anomalies (
     evaluation          VARCHAR(20)  NOT NULL DEFAULT 'UNCLASSIFIED',
     source              VARCHAR(16)  NOT NULL DEFAULT 'PYSHARK',
     created_at          DATETIME(6)  NOT NULL,
+    integrity_seal      CHAR(64)     NULL,
     PRIMARY KEY (id),
     KEY ix_anomalies_created (created_at),
     KEY ix_anomalies_rule (rule_id),
@@ -927,6 +933,96 @@ CREATE TABLE IF NOT EXISTS evaluation_run_detections (
 ) {TABLE_OPTIONS}
 """
 
+ANOMALY_RESPONSE_OBSERVATIONS = f"""
+CREATE TABLE IF NOT EXISTS anomaly_response_observations (
+    -- One row per AETHRA-SEC detection episode: what the capture saw come
+    -- back from the target. Kept apart from traffic_anomalies so the
+    -- detection record itself is never rewritten by this evidence.
+    anomaly_id          BIGINT UNSIGNED NOT NULL,
+    requester_ip        VARCHAR(45)  NOT NULL DEFAULT '',
+    responder_ip        VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    requests            INT UNSIGNED NOT NULL DEFAULT 0,
+    responses           INT UNSIGNED NOT NULL DEFAULT 0,
+    error_responses     INT UNSIGNED NOT NULL DEFAULT 0,
+    unmatched           INT UNSIGNED NOT NULL DEFAULT 0,
+    unknown_packets     INT UNSIGNED NOT NULL DEFAULT 0,
+    reverse_packets     INT UNSIGNED NOT NULL DEFAULT 0,
+    responder_is_local  TINYINT(1)   NULL,
+    observation_status  VARCHAR(48)  NOT NULL DEFAULT 'OBSERVED',
+    firewall_status     VARCHAR(16)  NULL,
+    last_request_at     DATETIME(6)  NULL,
+    last_response_at    DATETIME(6)  NULL,
+    counted_from        DATETIME(6)  NULL,
+    updated_at          DATETIME(6)  NOT NULL,
+    PRIMARY KEY (anomaly_id),
+    KEY ix_response_obs_status (observation_status),
+    CONSTRAINT fk_response_obs_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE CASCADE
+) {TABLE_OPTIONS}
+"""
+
+MITIGATION_ACTIONS = f"""
+CREATE TABLE IF NOT EXISTS mitigation_actions (
+    -- An operator's record that a mitigation was applied outside AETHRA-SEC
+    -- (AETHRA-SEC never changes a firewall), and what the capture and the
+    -- firewall showed afterwards.
+    id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    anomaly_id          BIGINT UNSIGNED NULL,
+    source_ip           VARCHAR(45)  NOT NULL DEFAULT '',
+    target_ip           VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    method              VARCHAR(48)  NOT NULL DEFAULT 'WINDOWS_FIREWALL_RULE',
+    rule_name           VARCHAR(190) NOT NULL DEFAULT '',
+    note                TEXT         NULL,
+    applied_at          DATETIME(6)  NOT NULL,
+    recorded_by         INT UNSIGNED NULL,
+    recorded_at         DATETIME(6)  NOT NULL,
+    status              VARCHAR(40)  NOT NULL DEFAULT 'MITIGATION APPLIED',
+    status_detail       TEXT         NULL,
+    post_requests       INT UNSIGNED NULL,
+    post_responses      INT UNSIGNED NULL,
+    post_unmatched      INT UNSIGNED NULL,
+    firewall_status     VARCHAR(16)  NULL,
+    verified_at         DATETIME(6)  NULL,
+    PRIMARY KEY (id),
+    KEY ix_mitigation_actions_anomaly (anomaly_id),
+    KEY ix_mitigation_actions_source (source_ip, applied_at),
+    CONSTRAINT fk_mitigation_actions_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE SET NULL,
+    CONSTRAINT fk_mitigation_actions_user
+        FOREIGN KEY (recorded_by) REFERENCES users (id) ON DELETE SET NULL
+) {TABLE_OPTIONS}
+"""
+
+FIREWALL_EVIDENCE = f"""
+CREATE TABLE IF NOT EXISTS firewall_evidence (
+    -- What Windows Defender Firewall could tell, each time it was asked.
+    -- Read-only evidence: nothing here reflects a change AETHRA-SEC made.
+    id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    collected_at        DATETIME(6)  NOT NULL,
+    anomaly_id          BIGINT UNSIGNED NULL,
+    mitigation_action_id BIGINT UNSIGNED NULL,
+    source_ip           VARCHAR(45)  NOT NULL DEFAULT '',
+    target_ip           VARCHAR(45)  NULL,
+    protocol_family     VARCHAR(16)  NOT NULL DEFAULT '',
+    block_status        VARCHAR(16)  NOT NULL DEFAULT 'UNVERIFIED',
+    drop_events         INT UNSIGNED NULL,
+    drop_source         VARCHAR(64)  NOT NULL DEFAULT '',
+    first_drop_at       DATETIME(6)  NULL,
+    last_drop_at        DATETIME(6)  NULL,
+    matching_rules      TEXT         NULL,
+    detail              TEXT         NULL,
+    PRIMARY KEY (id),
+    KEY ix_firewall_evidence_anomaly (anomaly_id, collected_at),
+    KEY ix_firewall_evidence_action (mitigation_action_id),
+    CONSTRAINT fk_firewall_evidence_anomaly
+        FOREIGN KEY (anomaly_id) REFERENCES traffic_anomalies (id) ON DELETE SET NULL,
+    CONSTRAINT fk_firewall_evidence_action
+        FOREIGN KEY (mitigation_action_id) REFERENCES mitigation_actions (id) ON DELETE SET NULL
+) {TABLE_OPTIONS}
+"""
+
 #: Ordered DDL, respecting foreign-key dependencies.
 CREATE_TABLE_STATEMENTS: tuple[tuple[str, str], ...] = (
     ("schema_migrations", SCHEMA_MIGRATIONS),
@@ -964,6 +1060,9 @@ CREATE_TABLE_STATEMENTS: tuple[tuple[str, str], ...] = (
     ("app_errors", APP_ERRORS),
     ("evaluation_runs", EVALUATION_RUNS),
     ("evaluation_run_detections", EVALUATION_RUN_DETECTIONS),
+    ("anomaly_response_observations", ANOMALY_RESPONSE_OBSERVATIONS),
+    ("mitigation_actions", MITIGATION_ACTIONS),
+    ("firewall_evidence", FIREWALL_EVIDENCE),
 )
 
 #: Every table AETHRA-SEC requires; used by the schema diagnostics check.
@@ -979,4 +1078,7 @@ EVIDENCE_TABLES: tuple[str, ...] = (
     "incident_events",
     "evaluation_runs",
     "evaluation_run_detections",
+    "anomaly_response_observations",
+    "mitigation_actions",
+    "firewall_evidence",
 )

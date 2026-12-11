@@ -98,8 +98,8 @@ class Palette:
     grid: str = "#171D28"
 
 
-#: The dark theme. This is the default: a security console is watched for
-#: hours in a dim room, and a bright page in that setting is fatiguing.
+#: The dark theme, for a console watched for hours in a dim room. It is one
+#: click away (the theme toggle) and is remembered once chosen.
 DARK_PALETTE = Palette()
 
 #: The light theme. Designed, not inverted - inverting a dark palette gives
@@ -190,7 +190,8 @@ class ActivePalette:
 THEMES: dict[str, Palette] = {"dark": DARK_PALETTE, "light": LIGHT_PALETTE}
 
 #: The theme used when nothing has been chosen or a stored name is unknown.
-DEFAULT_THEME = "dark"
+#: Light: it is what the laboratory's lit rooms and printed screenshots need.
+DEFAULT_THEME = "light"
 
 _active_theme = DEFAULT_THEME
 
@@ -265,6 +266,7 @@ def _refresh_colour_maps() -> None:
         "FAIL": PALETTE.critical,
         "SKIPPED": PALETTE.offline,
     })
+    RESPONSE_COLOURS.update(_response_colours())
     STATUS_COLOURS.update({
         "NEW": PALETTE.info,
         "INVESTIGATING": PALETTE.medium,
@@ -464,6 +466,40 @@ STATUS_COLOURS: dict[str, str] = {
     "COMPLETED": PALETTE.ok,
     "EXPIRED": PALETTE.offline,
 }
+
+
+def _response_colours() -> dict[str, str]:
+    """Request/response evidence states (Major Improvement, Parts 1-3).
+
+    Green is kept for an observed answer or a verified mitigation, amber for a
+    request nothing answered, blue for a block the firewall itself confirmed,
+    and grey for what the capture cannot judge. Awaiting stays uncoloured: it
+    is not yet a finding.
+    """
+    return {
+        "RESPONSE OBSERVED": PALETTE.ok,
+        "RESPONSE TO OBSERVED REQUEST": PALETTE.ok,
+        "MITIGATION VERIFIED": PALETTE.ok,
+        "NO RESPONSE OBSERVED": PALETTE.medium,
+        "NO CORRESPONDING RESPONSE OBSERVED": PALETTE.medium,
+        "VERIFICATION INCONCLUSIVE": PALETTE.medium,
+        "MITIGATION NOT VERIFIED": PALETTE.high,
+        "ERROR RESPONSE": PALETTE.high,
+        "FIREWALL BLOCK CONFIRMED": PALETTE.info,
+        "BLOCK ACTIVITY OBSERVED": PALETTE.info,
+        "NOT CORRELATED": PALETTE.offline,
+        "NO OBSERVED REQUEST": PALETTE.offline,
+        "DELIVERY OR CONNECTION STATUS UNKNOWN": PALETTE.offline,
+        "UNVERIFIED": PALETTE.offline,
+    }
+
+
+RESPONSE_COLOURS: dict[str, str] = _response_colours()
+
+
+def response_colour(value: object) -> str:
+    """Colour for a response or verification state; plain text when it makes no claim."""
+    return RESPONSE_COLOURS.get(str(value or "").strip().upper(), PALETTE.text)
 
 
 #: Glyphs used where a colour alone would not distinguish a value, so severity
@@ -850,6 +886,16 @@ def apply_theme(root: tk.Misc) -> Fonts:
     style.configure("AuthFieldFocus.TFrame", background=p.surface, borderwidth=1,
                     relief="solid", bordercolor=p.accent,
                     lightcolor=p.accent, darkcolor=p.accent)
+    # A field the operator left empty: the edge says which one, so the message
+    # band does not have to be read to find it.
+    style.configure("AuthFieldError.TFrame", background=p.surface, borderwidth=1,
+                    relief="solid", bordercolor=p.critical,
+                    lightcolor=p.critical, darkcolor=p.critical)
+    style.configure("AuthFieldHint.TLabel", background=p.surface,
+                    foreground=p.critical, font=fonts.small)
+    style.configure("Auth.Horizontal.TProgressbar", background=p.accent,
+                    troughcolor=p.surface, bordercolor=p.surface,
+                    lightcolor=p.accent, darkcolor=p.accent, thickness=3)
     style.configure("AuthTitle.TLabel", background=p.surface, foreground=p.text,
                     font=(fonts.family, 24, "bold"))
     style.configure("AuthSubtitle.TLabel", background=p.surface,

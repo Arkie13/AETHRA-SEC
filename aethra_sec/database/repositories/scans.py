@@ -31,6 +31,7 @@ from aethra_sec.models.scan import (
     ScanFinding,
     ScanHostResult,
 )
+from aethra_sec.security.record_seal import FINDING_SEAL_FIELDS, RecordSealer, SealReport
 from aethra_sec.utils.timeutil import to_db, utcnow
 
 _SCAN_SORTABLE = {"created_at", "started_at", "finished_at", "target", "status", "id"}
@@ -64,6 +65,57 @@ _FINDING_SELECT = (
 
 class ScanRepository(Repository):
     """Persists assessment runs and their real results."""
+
+    def __init__(self, db: Any, sealer: RecordSealer | None = None) -> None:
+        """Bind to ``db``; findings are sealed with ``sealer`` (the installation key by default)."""
+        super().__init__(db)
+        self._sealer = sealer
+
+    @property
+    def sealer(self) -> RecordSealer:
+        """The sealer, loading the installation key on first use."""
+        if self._sealer is None:
+            self._sealer = RecordSealer.from_file()
+        return self._sealer
+
+    # ------------------------------------------------------------------
+    # Integrity seals
+    # ------------------------------------------------------------------
+    def _reseal_findings(self, where: str, params: tuple[Any, ...]) -> None:
+        """Recompute the seal of the findings the application just wrote.
+
+        Every write to ``scan_findings`` in this class ends here, so a row's
+        seal always matches what the application stored. A change made
+        anywhere else leaves it stale for :meth:`verify_finding_seals`.
+        """
+        rows = self.db.query(
+            f"SELECT {', '.join(FINDING_SEAL_FIELDS)} FROM scan_findings WHERE {where}", params
+        )
+        if rows:
+            self.db.execute_many(
+                "UPDATE scan_findings SET integrity_seal = %s WHERE id = %s",
+                [(self.sealer.seal_finding(row), int(row["id"])) for row in rows],
+            )
+
+    def verify_finding_seals(self, batch_size: int = 2000) -> SealReport:
+        """Check every finding's seal against its current contents."""
+        columns = ", ".join((*FINDING_SEAL_FIELDS, "integrity_seal"))
+        checked, altered, unsealed, last_id = 0, [], [], 0
+        while True:
+            rows = self.db.query(
+                f"SELECT {columns} FROM scan_findings WHERE id > %s ORDER BY id LIMIT %s",
+                (last_id, int(batch_size)),
+            )
+            if not rows:
+                break
+            for row in rows:
+                checked += 1
+                if not row.get("integrity_seal"):
+                    unsealed.append(int(row["id"]))
+                elif not self.sealer.finding_is_intact(row):
+                    altered.append(int(row["id"]))
+            last_id = int(rows[-1]["id"])
+        return SealReport(checked=checked, altered=tuple(altered), unsealed=tuple(unsealed))
 
     # ------------------------------------------------------------------
     # Mapping
@@ -397,18 +449,24 @@ class ScanRepository(Repository):
         """
         if not host_id or not scan_id:
             return 0
-        return self.db.execute(
+        now = to_db(utcnow())
+        superseded = self.db.execute(
             "UPDATE scan_findings SET resolved_at = %s "
             "WHERE host_id = %s AND scan_id < %s AND resolved_at IS NULL",
-            (to_db(utcnow()), int(host_id), int(scan_id)),
+            (now, int(host_id), int(scan_id)),
         )
+        if superseded:
+            self._reseal_findings(
+                "host_id = %s AND scan_id < %s AND resolved_at = %s", (int(host_id), int(scan_id), now)
+            )
+        return superseded
 
     def add_findings(self, findings: list[ScanFinding]) -> int:
         """Batch-insert derived security findings."""
         if not findings:
             return 0
         now = to_db(utcnow())
-        return self.db.execute_many(
+        inserted = self.db.execute_many(
             "INSERT INTO scan_findings (scan_id, scan_host_id, host_id, "
             "ip_address, port, protocol, service, title, observation, concern, "
             "risk_level, risk_rationale, evidence, reference_id, "
@@ -429,6 +487,13 @@ class ScanRepository(Repository):
                 for f in findings
             ],
         )
+        scan_ids = sorted({int(f.scan_id) for f in findings if f.scan_id})
+        if scan_ids:
+            marks = ", ".join(["%s"] * len(scan_ids))
+            self._reseal_findings(
+                f"scan_id IN ({marks}) AND integrity_seal IS NULL AND created_at = %s", (*scan_ids, now)
+            )
+        return inserted
 
     # ------------------------------------------------------------------
     # Reads
@@ -568,12 +633,14 @@ class ScanRepository(Repository):
             "UPDATE scan_findings SET resolved_at = %s WHERE id = %s",
             (to_db(utcnow()), finding_id),
         )
+        self._reseal_findings("id = %s", (int(finding_id),))
 
     def reopen_finding(self, finding_id: int) -> None:
         """Clear a finding's resolved timestamp."""
         self.db.execute(
             "UPDATE scan_findings SET resolved_at = NULL WHERE id = %s", (finding_id,)
         )
+        self._reseal_findings("id = %s", (int(finding_id),))
 
     # ------------------------------------------------------------------
     # Counters

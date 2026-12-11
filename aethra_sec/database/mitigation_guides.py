@@ -18,6 +18,8 @@ Firewall on a real Windows 11 host before it was written down:
   device by its hardware address rather than by a DHCP lease.
 * ``-Protocol ICMPv4 -IcmpType 8 -RemoteAddress <addr>`` was dry-run and
   accepted, so an ICMP sweep can be blocked at the endpoint.
+* ``-Protocol Any -RemoteAddress <addr>`` was dry-run and accepted, which is
+  the HTTP flood rule: every connection from that one address.
 * ``-Protocol ARP`` is REJECTED - "The protocol is invalid." Windows
   Defender Firewall cannot filter ARP, because ARP is resolved below the
   layer it filters. The host-sweep guide says so outright instead of
@@ -797,80 +799,97 @@ GUIDES: dict[str, dict[str, str]] = {
     },
 
     # -- HTTP flood ---------------------------------------------------------
+    # The recommended response is a Windows Defender Firewall inbound rule of
+    # protocol type Any, scoped to the source: it blocks every connection from
+    # that address. Researchers' decision, 2026-10-31.
     "MIT-HTTP-FLOOD": {
         "enforcement_point": (
-            f"{WEB} first; {EDGE} for volume. A host firewall is the wrong "
-            "tool here.\n\n"
-            "An HTTP flood is valid requests arriving too fast. Windows "
-            "Defender Firewall works at the packet level: it can allow or "
-            "block a port, but it cannot count requests, cannot rate-limit, "
-            "and cannot tell one HTTP request from another. Blocking port 80 "
-            "or 443 takes the site off the air, which is what the attack "
-            "wanted."
+            f"{HOST}, on the machine being flooded (<TARGET_IP>). The rule is "
+            "an inbound block of protocol type Any, scoped to <SOURCE_IP>, so "
+            "every connection from that address is refused and the web service "
+            "stays available to everyone else.\n\n"
+            "Windows Defender Firewall works at the packet level: it can block "
+            "an address, but it cannot count requests and cannot rate-limit. "
+            f"For request-level control use the {WEB.lower()}; for volume that "
+            f"fills the link use the {EDGE.lower()}."
         ),
         "procedure_steps": _steps(
-            "Confirm it is actually abnormal. Check the web server's own "
-            "access log for <TARGET_IP> and compare the request rate with a "
-            "normal busy period. A lecture starting, a deadline, or a link "
-            "being shared all produce genuine spikes.",
-            "Look at what the requests have in common in the access log: one "
-            "source address, one URL, one user agent, no referrer. That "
-            "pattern is what any rate limit or filter will key on.",
-            "If the traffic comes from a small number of verified-hostile "
-            "addresses, block those addresses - not the port - at the web "
-            "server or reverse proxy, where the block can be specific to the "
-            "site.",
-            "Enable request rate limiting in whatever actually sits in front "
-            "of the site. In IIS this is the Dynamic IP Restrictions module, "
-            "if it is installed. In nginx it is limit_req_zone with limit_req. "
-            "In Apache it is a module such as mod_ratelimit or mod_evasive. "
-            "Confirm which of these you actually run before configuring any of "
-            "them - do not follow instructions for a product you do not have.",
-            "Only if you must take the service off the air deliberately, and "
-            "understand that this is an outage: "
+            "Confirm <SOURCE_IP> is the flooding client and not a genuine one. "
+            "Check the web server's own access log for <TARGET_IP> and compare "
+            "the request rate with a normal busy period. A lecture starting, a "
+            "deadline, or a link being shared all produce genuine spikes.",
+            _OPEN_WF,
+            "Select Inbound Rules, then New Rule. On the Rule Type page choose "
+            "Custom, then Next. On the Program page keep All programs, then "
+            "Next.",
+            "On the Protocol and Ports page set Protocol type to Any, then "
+            "Next. Any covers every protocol, so no port is entered.",
+            "On the Scope page, under 'Which remote IP addresses does this rule "
+            "apply to?', choose These IP addresses, Add, and enter <SOURCE_IP>. "
+            "Leave the local addresses as Any IP address, then Next. Do not "
+            "leave the remote addresses as Any: that would refuse every "
+            "inbound connection from every machine.",
+            "On the Action page choose Block the connection, then Next. On the "
+            "Profile page keep Domain, Private and Public ticked, then Next.",
+            _NAME_IT + " Then choose Finish.",
+            "PowerShell equivalent, run as Administrator: "
             "New-NetFirewallRule -DisplayName 'AETHRA-SEC HTTP <SOURCE_IP>' "
-            "-Direction Inbound -Action Block -Protocol TCP -LocalPort 443 "
-            "-RemoteAddress <SOURCE_IP>  - scoped to the source, never to all "
-            "addresses.",
+            "-Direction Inbound -Action Block -Protocol Any "
+            "-RemoteAddress <SOURCE_IP>",
+            "If the flood continues from other addresses, repeat for each "
+            "confirmed address. Where many addresses are involved, enable "
+            "request rate limiting in whatever sits in front of the site. In "
+            "IIS this is the Dynamic IP Restrictions module, if it is "
+            "installed. In nginx it is limit_req_zone with limit_req. In Apache "
+            "it is a module such as mod_ratelimit or mod_evasive. Confirm which "
+            "of these you actually run before configuring any of them - do not "
+            "follow instructions for a product you do not have.",
             "If the volume saturates the link, no change on this host will "
             "help. Give the network administrator or service provider the "
             "source addresses, the target and the time window.",
-            _NAME_IT,
+            "In AETHRA-SEC, open the detection and choose Record mitigation "
+            "applied, so the traffic after this moment can be checked against "
+            "the rule.",
         ),
         "verification_steps": _steps(
-            "Watch the web server's access log live and confirm the unwanted "
-            "request rate falls.",
-            "Load the site yourself from a normal client and confirm it still "
-            "serves pages at usual speed. A mitigation that breaks the site is "
-            "not a mitigation.",
-            "If you added a rate limit, confirm it is rejecting with the "
-            "expected status - 429 or 503 depending on the product - rather "
-            "than dropping legitimate users.",
-            "If you added a firewall rule: Get-NetFirewallRule -DisplayName "
+            "Confirm the rule is active: Get-NetFirewallRule -DisplayName "
             "'AETHRA-SEC HTTP*' | Select-Object Enabled, Action",
-            "Compare AETHRA-SEC HTTP detections before and after.",
+            "Watch the web server's access log live and confirm requests from "
+            "<SOURCE_IP> have stopped.",
+            "Load the site yourself from a different client and confirm it "
+            "still serves pages at usual speed.",
+            "Expect AETHRA-SEC and Wireshark to keep showing the requests. "
+            "Capture happens at the network adapter, before the firewall drops "
+            "them, so packets still arriving does not mean the rule failed. "
+            "What changes is that <TARGET_IP> stops answering <SOURCE_IP>.",
+            "Check the Response column on the detection: answers from the "
+            "target should stop. Without the firewall's own drop log the block "
+            "stays UNVERIFIED, and the mitigation reads VERIFICATION "
+            "INCONCLUSIVE.",
         ),
         "rollback_steps": _steps(
-            "Remove the rate limit in the product that applies it, by reverting "
-            "the specific configuration block you added, and reload that "
-            "service.",
-            "If you added a firewall rule: Disable-NetFirewallRule "
-            "-DisplayName 'AETHRA-SEC HTTP <SOURCE_IP>'",
-            "Load the site from an ordinary client and confirm it is served "
-            "normally.",
+            "Disable-NetFirewallRule -DisplayName 'AETHRA-SEC HTTP <SOURCE_IP>'",
+            "Confirm <SOURCE_IP> can reach the service again, if it should.",
             "Remove-NetFirewallRule -DisplayName "
             "'AETHRA-SEC HTTP <SOURCE_IP>' once you are satisfied.",
+            "If you also added a rate limit, revert the specific configuration "
+            "block you added in the product that applies it, and reload that "
+            "service.",
         ),
         "operational_warnings": (
-            "A Windows firewall rule cannot rate-limit HTTP. If you need "
-            "requests per second, it has to be done at the web server, the "
-            "reverse proxy or a web application firewall.\n\n"
-            "Blocking TCP 80 or 443 is an outage, not a mitigation.\n\n"
-            "HTTP floods frequently come from many addresses, so blocking one "
-            "achieves little.\n\n"
-            "Rate limits set too aggressively will reject real users, and that "
-            "looks identical to the attack succeeding.\n\n"
-            "Taking the web service down should not be the default response."
+            "Protocol type Any blocks everything from <SOURCE_IP>, not only "
+            "HTTP: file sharing, remote desktop and ping from that address stop "
+            "too. If it is a shared address, every user behind it is cut off.\n\n"
+            "Always set the remote address. A rule of protocol type Any with no "
+            "remote address refuses all inbound connections to this machine, "
+            "including legitimate users of the site.\n\n"
+            "The rule protects only the machine it is created on, and only when "
+            "that machine is <TARGET_IP>.\n\n"
+            "Windows Defender Firewall cannot rate-limit HTTP, and HTTP floods "
+            "often come from many addresses, so one rule may achieve little "
+            "against a distributed flood.\n\n"
+            "The packets still reach the network adapter, so this does not "
+            "reduce traffic on the link."
         ),
     },
 }

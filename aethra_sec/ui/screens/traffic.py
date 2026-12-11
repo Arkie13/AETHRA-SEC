@@ -25,6 +25,7 @@ from tkinter import ttk
 from typing import Any
 
 from aethra_sec.analytics.display_filter import (
+    CLASS_PRESETS,
     HTTPS_NOTICE,
     NOT_VISIBLE_NOTICE,
     ComposedFilter,
@@ -32,6 +33,7 @@ from aethra_sec.analytics.display_filter import (
     FilterSyntaxError,
     compose_filter,
 )
+from aethra_sec.analytics.flow_correlation import Correlation
 from aethra_sec.analytics.traffic_direction import DIRECTION_ORDER, Direction
 from aethra_sec.core.errors import AethraError
 from aethra_sec.core.events import Event, EventType
@@ -79,7 +81,19 @@ PACKET_COLUMNS = (
     Column("dport", "Dst port", width=66, anchor="e"),
     Column("length", "Length", width=60, anchor="e"),
     Column("direction", "Direction", width=80),
-    Column("info", "Info", width=360, stretch=True),
+    # Request/response role and what came back (Major Improvement, Part 2).
+    # The Response column colours the row: green answered, amber unanswered,
+    # grey not judgeable - never colour alone, the word is always there.
+    Column("ptype", "Packet type", width=150),
+    Column("response", "Response", width=170, colour_by="response"),
+    Column("info", "Info", width=300, stretch=True),
+)
+
+#: What every packet row's evidence is: where it was observed.
+EVIDENCE_SOURCE = (
+    "Npcap/TShark live capture at the network adapter. Npcap sits below the "
+    "Windows firewall, so an inbound packet is captured whether or not the "
+    "firewall then drops it."
 )
 
 
@@ -123,7 +137,17 @@ PROTOCOL_BUTTONS: tuple[tuple[str, str], ...] = (
     ("ICMP", "ICMP"),
     ("DNS", "DNS"),
     ("ARP", "ARP"),
+    ("OTHER", "Other"),
 )
+
+#: Request/response views, from the classification the capture worker writes.
+CLASS_BUTTONS: tuple[tuple[str, str], ...] = tuple(
+    (preset.key, preset.label) for preset in CLASS_PRESETS
+)
+
+#: Most rows whose request is still awaiting an answer that the screen keeps
+#: re-checking. Bounded by the table's own row cap in practice.
+MAX_AWAITING_ROWS = 4000
 
 #: How an IP or port search is scoped, as its combobox shows it.
 SCOPE_LABELS: dict[str, str] = {
@@ -208,6 +232,11 @@ class TrafficScreen(Screen):
         self._active_filter: ComposedFilter = compose_filter(FilterRequest())
         self._direction_key = ""
         self._protocol_key = ""
+        self._class_key = ""
+        #: Table key -> packet, for rows whose request was still awaiting an
+        #: answer when drawn. Re-checked on each tick so the Response cell
+        #: moves to RESPONSE OBSERVED or NO RESPONSE OBSERVED.
+        self._awaiting: dict[str, CapturedPacket] = {}
         #: Generation of the packet-view table this screen is showing. A batch
         #: from any other generation was filtered under a different filter.
         self._expected_generation = 0
@@ -376,6 +405,7 @@ class TrafficScreen(Screen):
                 RowAction("Inspect packet", self._inspect_packet),
                 RowAction("Follow TCP stream", lambda row: self._inspect_packet(row, follow="tcp")),
                 RowAction("Follow UDP stream", lambda row: self._inspect_packet(row, follow="udp")),
+                RowAction("Show flow details", self._show_flow_details),
                 RowAction("Mark / unmark packet", self._toggle_mark),
                 RowAction("Copy packet summary", self._copy_packet_summary),
                 RowAction("Filter by source", lambda row: self._filter_by(row, "src_ip")),
@@ -412,6 +442,13 @@ class TrafficScreen(Screen):
                 style="Tool.TButton",
             )
         presets.add_label("·")
+        self._class_buttons: dict[str, ttk.Button] = {}
+        for key, label in CLASS_BUTTONS:
+            self._class_buttons[key] = presets.add_button(
+                label, lambda chosen=key: self._select_class(chosen),
+                style="Tool.TButton",
+            )
+        presets.add_label("·")
         clear_button = presets.add_button(
             "Clear Filter", self._clear_filters, style="Tool.TButton"
         )
@@ -419,7 +456,8 @@ class TrafficScreen(Screen):
         # presets on two rows. Sized to their labels they fit on one, and the
         # table keeps the height.
         for button in (
-            *self._direction_buttons.values(), *self._protocol_buttons.values(), clear_button
+            *self._direction_buttons.values(), *self._protocol_buttons.values(),
+            *self._class_buttons.values(), clear_button,
         ):
             button.configure(width=len(str(button.cget("text"))) + 1)
         Tooltip(
@@ -429,6 +467,23 @@ class TrafficScreen(Screen):
             "network TAP, or AETHRA-SEC in the traffic path.",
         )
         Tooltip(self._protocol_buttons["HTTPS"], HTTPS_NOTICE)
+        Tooltip(
+            self._protocol_buttons["OTHER"],
+            "Traffic that is not TCP, UDP, ICMP or ARP (for example IGMP or "
+            "non-IP frames).",
+        )
+        Tooltip(
+            self._class_buttons["UNMATCHED"],
+            "Requests nothing answered within the response timeout. That is "
+            "what this capture point saw - consistent with a firewall drop, "
+            "but also with a host that is down or a reply on another path. It "
+            "is not, on its own, a confirmed block.",
+        )
+        Tooltip(
+            self._class_buttons["UNKNOWN"],
+            "Packets whose role cannot be decided from decoded fields - for "
+            "example plain UDP, which has no request or reply of its own.",
+        )
         Tooltip(
             self._protocol_buttons["SITES"],
             "Names this computer connected to or looked up: HTTPS server names "
@@ -542,7 +597,14 @@ class TrafficScreen(Screen):
         self._view_counts_label = ttk.Label(
             card, text="", style="CardDim.TLabel", justify="left"
         )
-        self._view_counts_label.pack(fill="x", anchor="w", pady=(2, 4))
+        self._view_counts_label.pack(fill="x", anchor="w", pady=(2, 0))
+        # Request/response classification summary for the session, from the
+        # capture worker's correlator - every packet captured, not only those
+        # the table lists.
+        self._class_summary_label = ttk.Label(
+            card, text="", style="CardDim.TLabel", justify="left"
+        )
+        self._class_summary_label.pack(fill="x", anchor="w", pady=(2, 4))
         # Notes shown only when they apply: the HTTPS limitation, a view that
         # depends on traffic this adapter cannot see, what the table could not
         # hold. They report what was counted; nothing here is estimated.
@@ -553,7 +615,8 @@ class TrafficScreen(Screen):
         def rewrap(event: tk.Event) -> None:
             width = max(360, event.width - 2 * METRICS.space_lg)
             for label in (
-                self._filter_state_label, self._view_counts_label, self._surge_label
+                self._filter_state_label, self._view_counts_label,
+                self._class_summary_label, self._surge_label,
             ):
                 label.configure(wraplength=width)
 
@@ -1104,6 +1167,7 @@ class TrafficScreen(Screen):
         self._cancel_flush()
         self._table.clear()
         self._packet_index.clear()
+        self._awaiting.clear()
         # Nothing is selected any more, so the detail pane gives its rows back.
         self._detail_card.pack_forget()
         self._buffer.clear()
@@ -1121,6 +1185,10 @@ class TrafficScreen(Screen):
         """Choose a protocol view; choosing the active one again removes it."""
         self._apply_display_filter(protocol="" if key == self._protocol_key else key)
 
+    def _select_class(self, key: str) -> None:
+        """Choose a request/response view; choosing the active one again removes it."""
+        self._apply_display_filter(packet_class="" if key == self._class_key else key)
+
     def _clear_filters(self) -> None:
         """Return to all traffic. Capture continues and nothing is discarded."""
         self._display_filter_var.set("")
@@ -1128,7 +1196,7 @@ class TrafficScreen(Screen):
         self._port_var.set("")
         self._ip_scope_var.set(SCOPE_LABELS["either"])
         self._port_scope_var.set(SCOPE_LABELS["either"])
-        self._apply_display_filter(direction="", protocol="")
+        self._apply_display_filter(direction="", protocol="", packet_class="")
 
     @staticmethod
     def _scope_of(variable: tk.StringVar) -> str:
@@ -1137,12 +1205,14 @@ class TrafficScreen(Screen):
         return next((key for key, text in SCOPE_LABELS.items() if text == label), "either")
 
     def _filter_request(
-        self, *, direction: str | None = None, protocol: str | None = None
+        self, *, direction: str | None = None, protocol: str | None = None,
+        packet_class: str | None = None,
     ) -> FilterRequest:
         """Everything on the filter bar, as one request."""
         return FilterRequest(
             direction=self._direction_key if direction is None else direction,
             protocol=self._protocol_key if protocol is None else protocol,
+            packet_class=self._class_key if packet_class is None else packet_class,
             ip=self._ip_var.get(),
             ip_scope=self._scope_of(self._ip_scope_var),
             port=self._port_var.get(),
@@ -1151,7 +1221,8 @@ class TrafficScreen(Screen):
         )
 
     def _apply_display_filter(
-        self, *, direction: str | None = None, protocol: str | None = None
+        self, *, direction: str | None = None, protocol: str | None = None,
+        packet_class: str | None = None,
     ) -> None:
         """Validate what the bar asks for and hand it to the packet view.
 
@@ -1160,7 +1231,9 @@ class TrafficScreen(Screen):
         If any part of the request is invalid, nothing is applied: the filter in
         force stays in force, and the buttons keep showing it.
         """
-        request = self._filter_request(direction=direction, protocol=protocol)
+        request = self._filter_request(
+            direction=direction, protocol=protocol, packet_class=packet_class
+        )
         try:
             composed = compose_filter(request)
         except FilterSyntaxError as exc:
@@ -1186,6 +1259,7 @@ class TrafficScreen(Screen):
         self._active_filter = composed
         self._direction_key = request.direction
         self._protocol_key = request.protocol
+        self._class_key = request.packet_class
         self._expected_generation = generation
         self._clear_table_rows()
         self._table.set_empty_text("Applying the display filter to captured packets...")
@@ -1228,6 +1302,10 @@ class TrafficScreen(Screen):
         for key, button in self._protocol_buttons.items():
             button.configure(
                 style="ToolAccent.TButton" if key == self._protocol_key else "Tool.TButton"
+            )
+        for key, button in getattr(self, "_class_buttons", {}).items():
+            button.configure(
+                style="ToolAccent.TButton" if key == self._class_key else "Tool.TButton"
             )
 
     def _render_filter_state(self) -> None:
@@ -1605,6 +1683,7 @@ class TrafficScreen(Screen):
                 f"   decoded layers: {', '.join(packet.layers) or na}",
             ]
             lines.extend(self._protocol_detail_lines(packet))
+            lines.extend(self._classification_lines(packet))
             lines.extend([
                 "",
                 "Fields not present in this frame are shown as N/A; AETHRA-SEC "
@@ -1613,6 +1692,35 @@ class TrafficScreen(Screen):
             ])
             self._detail_text.insert("1.0", "\n".join(lines))
         self._detail_text.configure(state="disabled")
+
+    @staticmethod
+    def _classification_lines(packet: CapturedPacket) -> list[str]:
+        """Packet type, flow and correlation, with what decided them.
+
+        A value the frame should carry but does not is N/A; a value that does
+        not apply to this kind of frame says "not applicable".
+        """
+        na = "N/A"
+        not_applicable = "not applicable"
+        if packet.icmp_type is None:
+            icmp = not_applicable
+        elif packet.icmp_ident is not None:
+            icmp = f"identifier {packet.icmp_ident}   sequence {packet.icmp_seq}"
+        else:
+            icmp = na if packet.icmp_type in (0, 8, 128, 129) else not_applicable
+        if packet.dns_id is not None:
+            dns = str(packet.dns_id)
+        else:
+            dns = na if packet.has_layer("DNS", "MDNS") else not_applicable
+        return [
+            f"Packet type      : {packet.packet_type or na}"
+            + (f"   ({packet.type_basis})" if packet.type_basis else ""),
+            f"Flow ID          : {packet.flow_id or na}",
+            f"Response         : {packet.correlation or na}",
+            f"ICMP echo IDs    : {icmp}",
+            f"DNS transaction  : {dns}",
+            f"Evidence source  : {EVIDENCE_SOURCE}",
+        ]
 
     @staticmethod
     def _direction_text(packet: CapturedPacket) -> str:
@@ -1867,9 +1975,13 @@ class TrafficScreen(Screen):
                     "dport": packet.dst_port if packet.dst_port is not None else "",
                     "length": packet.length,
                     "direction": (packet.direction or "").title(),
+                    "ptype": packet.packet_type or "",
+                    "response": packet.correlation or "",
                     "info": truncate(packet.info, 160),
                 }
             )
+            if packet.correlation == Correlation.AWAITING_RESPONSE.value:
+                self._awaiting[key] = packet
         if rows:
             self._table.add_rows(rows)
             self._update_row_counter()
@@ -1880,6 +1992,13 @@ class TrafficScreen(Screen):
                 self._packet_index = {
                     k: v for k, v in self._packet_index.items() if k in keep
                 }
+                self._awaiting = {
+                    k: v for k, v in self._awaiting.items() if k in keep
+                }
+            if len(self._awaiting) > MAX_AWAITING_ROWS:
+                # Oldest first: those are the ones whose outcome is decided.
+                for stale in list(self._awaiting)[: len(self._awaiting) - MAX_AWAITING_ROWS]:
+                    del self._awaiting[stale]
 
     def _apply_snapshot(self, snapshot: Any) -> None:
         """Update the analytics column from a live snapshot."""
@@ -1913,3 +2032,96 @@ class TrafficScreen(Screen):
     def on_tick(self) -> None:
         """Keep the capture counters current."""
         self._update_capture_state()
+        self._refresh_awaiting_rows()
+        self._update_class_summary()
+
+    def _refresh_awaiting_rows(self) -> None:
+        """Move Response cells off AWAITING once the correlator has decided.
+
+        Reads attributes the capture worker already wrote; no computation and
+        no database access happen here. Bounded by :data:`MAX_AWAITING_ROWS`.
+        """
+        if not self._awaiting:
+            return
+        waiting = Correlation.AWAITING_RESPONSE.value
+        changes = {
+            key: {"response": packet.correlation}
+            for key, packet in self._awaiting.items()
+            if packet.correlation != waiting
+        }
+        if not changes:
+            return
+        self._table.update_rows("_key", changes)
+        for key in changes:
+            self._awaiting.pop(key, None)
+
+    def _update_class_summary(self) -> None:
+        """Session-wide request/response counts from the capture worker."""
+        label = getattr(self, "_class_summary_label", None)
+        capture = self.context.capture
+        flows = getattr(capture, "flows", None) if capture is not None else None
+        if label is None or flows is None:
+            return
+        stats = flows.statistics()
+        parts = [
+            f"REQUESTS {stats.requests:,}",
+            f"RESPONSES {stats.responses:,}",
+            f"REPLIES {stats.replies:,}",
+            f"ERROR RESPONSES {stats.errors:,}",
+            f"UNMATCHED {stats.unmatched:,}",
+            f"UNKNOWN {stats.unknown:,}",
+            f"AWAITING {stats.pending:,}",
+            f"FLOWS {stats.flows:,}",
+        ]
+        text = "THIS SESSION:  " + "   ".join(parts)
+        dropped = sum(stats.dropped.values())
+        if dropped:
+            text += "   ·   correlation tables shed " + ", ".join(
+                f"{count:,} ({reason})" for reason, count in stats.dropped.items()
+            )
+        label.configure(text=text)
+
+    def _show_flow_details(self, row: dict[str, Any]) -> None:
+        """Both directions of the selected packet's conversation."""
+        packet = self._packet_index.get(str(row.get("_key", "")))
+        capture = self.context.capture
+        flows = getattr(capture, "flows", None) if capture is not None else None
+        if packet is None or flows is None or not packet.flow_id:
+            show_message(
+                self, "Flow details",
+                "This packet has no flow record.",
+                detail="It has left the view buffer, or it carries no IP endpoints.",
+                fonts=self.fonts,
+            )
+            return
+        flow = flows.flow(packet.flow_id)
+        if flow is None:
+            show_message(
+                self, "Flow details", f"Flow {packet.flow_id} has aged out of the flow table.",
+                detail="The flow table keeps the most recently active conversations only.",
+                fonts=self.fonts,
+            )
+            return
+
+        def side(endpoint: tuple[str, int | None]) -> str:
+            ip, port = endpoint
+            return f"{ip}:{port}" if port is not None else ip
+
+        lines = [
+            f"Flow ID          : {flow.flow_id}",
+            f"Conversation     : {flow.describe()}",
+            f"First seen       : {format_local_ms(flow.first_seen)}",
+            f"Last seen        : {format_local_ms(flow.last_seen)}",
+            f"Packets          : {side(flow.endpoint_a)} -> {side(flow.endpoint_b)}: "
+            f"{flow.packets_a_to_b:,}   {side(flow.endpoint_b)} -> {side(flow.endpoint_a)}: "
+            f"{flow.packets_b_to_a:,}",
+            f"Bytes            : {flow.bytes_total:,}",
+            f"Requests         : {flow.requests:,}",
+            f"Answers          : {flow.answers:,}  (responses, replies, accepts, resets, ICMP errors)",
+            f"Unanswered       : {flow.unmatched:,}  (no answer within the response timeout)",
+            f"Not judgeable    : {flow.unknown:,}  (no request/response structure, e.g. plain UDP)",
+            f"Flow status      : {flow.status()}",
+            "",
+            EVIDENCE_SOURCE,
+        ]
+        show_message(self, "Flow details", flow.describe(), detail="\n".join(lines), fonts=self.fonts)

@@ -1120,6 +1120,108 @@ def _apply_severity_matches_peak_rate(db: "DatabaseManager") -> None:
     )
 
 
+def _apply_response_correlation(db: "DatabaseManager") -> None:
+    """Add request/response evidence, mitigation records and firewall evidence.
+
+    Non-destructive: three new tables, and one nullable column on
+    ``traffic_records``. No existing row is changed. Rows stored before this
+    migration keep ``packet_type`` NULL - their role was never recorded, and
+    nothing is back-filled from a guess.
+
+    The column is added with ALGORITHM=INSTANT where the server supports it
+    (MariaDB 10.3+), so a large traffic table is not rebuilt.
+    """
+    for table in ("mitigation_actions", "anomaly_response_observations", "firewall_evidence"):
+        db.execute(CREATE_TABLE_STATEMENTS_BY_NAME[table])
+    if not _column_exists(db, "traffic_records", "packet_type"):
+        statement = "ALTER TABLE traffic_records ADD COLUMN packet_type VARCHAR(24) NULL"
+        try:
+            db.execute(statement + ", ALGORITHM=INSTANT")
+        except Exception:  # noqa: BLE001 - server without instant ADD COLUMN
+            LOGGER.info("Instant ADD COLUMN unavailable; adding packet_type with a table rebuild.")
+            db.execute(statement)
+
+
+def _apply_finding_integrity_seal(db: "DatabaseManager") -> None:
+    """Seal every stored assessment finding against changes made outside the application.
+
+    Adds ``scan_findings.integrity_seal`` and seals the existing rows with the
+    installation's key (:mod:`aethra_sec.security.record_seal`). A row sealed
+    here is certified as it stands on the day of this migration: a change made
+    to it before then cannot be detected, and the log line says so.
+
+    No finding's content or state is changed.
+    """
+    from aethra_sec.security.record_seal import FINDING_SEAL_FIELDS, RecordSealer
+
+    if not _column_exists(db, "scan_findings", "integrity_seal"):
+        db.execute(
+            "ALTER TABLE scan_findings ADD COLUMN integrity_seal CHAR(64) NULL AFTER created_at"
+        )
+    sealer = RecordSealer.from_file()
+    columns = ", ".join(FINDING_SEAL_FIELDS)
+    sealed, last_id = 0, 0
+    while True:
+        rows = db.query(
+            f"SELECT {columns} FROM scan_findings "
+            "WHERE integrity_seal IS NULL AND id > %s ORDER BY id LIMIT 1000",
+            (last_id,),
+        )
+        if not rows:
+            break
+        db.execute_many(
+            "UPDATE scan_findings SET integrity_seal = %s WHERE id = %s",
+            [(sealer.seal_finding(row), int(row["id"])) for row in rows],
+        )
+        sealed += len(rows)
+        last_id = int(rows[-1]["id"])
+    LOGGER.info(
+        "Sealed %s existing finding(s). Their seals certify each row as it stands "
+        "today; a change made before this migration cannot be detected.", sealed,
+    )
+
+
+def _apply_alert_integrity_seal(db: "DatabaseManager") -> None:
+    """Seal every stored Snort alert and detection against changes made outside the application.
+
+    Adds ``integrity_seal`` to ``snort_alerts`` and ``traffic_anomalies`` and
+    seals the existing rows with the installation's key, as migration 30 did
+    for scan findings. A row sealed here is certified as it stands on the day
+    of this migration; a change made to it before then cannot be detected.
+
+    No alert's or detection's content or state is changed.
+    """
+    from aethra_sec.security.record_seal import SEALED_TABLES, RecordSealer
+
+    sealer = RecordSealer.from_file()
+    for table, fields in SEALED_TABLES.items():
+        if not _column_exists(db, table, "integrity_seal"):
+            statement = f"ALTER TABLE {table} ADD COLUMN integrity_seal CHAR(64) NULL"
+            try:
+                db.execute(statement + ", ALGORITHM=INSTANT")
+            except Exception:  # noqa: BLE001 - server without instant ADD COLUMN
+                db.execute(statement)
+        sealed, last_id = 0, 0
+        while True:
+            rows = db.query(
+                f"SELECT {', '.join(fields)} FROM {table} "
+                "WHERE integrity_seal IS NULL AND id > %s ORDER BY id LIMIT 2000",
+                (last_id,),
+            )
+            if not rows:
+                break
+            db.execute_many(
+                f"UPDATE {table} SET integrity_seal = %s WHERE id = %s",
+                [(sealer.seal_row(table, row), int(row["id"])) for row in rows],
+            )
+            sealed += len(rows)
+            last_id = int(rows[-1]["id"])
+        LOGGER.info(
+            "Sealed %s existing row(s) of %s. Their seals certify each row as it stands today; "
+            "a change made before this migration cannot be detected.", sealed, table,
+        )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial_schema", _apply_initial_schema),
     Migration(2, "password_recovery_requests", _apply_password_recovery),
@@ -1151,6 +1253,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(26, "peak_not_below_severity", _apply_peak_not_below_severity),
     Migration(27, "severity_matches_peak_rate", _apply_severity_matches_peak_rate),
     Migration(28, "snort_alert_peak_pps", _apply_snort_alert_peak_pps),
+    Migration(29, "response_correlation", _apply_response_correlation),
+    Migration(30, "finding_integrity_seal", _apply_finding_integrity_seal),
+    Migration(31, "alert_integrity_seal", _apply_alert_integrity_seal),
 )
 
 LATEST_VERSION: int = max(m.version for m in MIGRATIONS)
@@ -1206,6 +1311,7 @@ def ensure_database_exists(settings: DatabaseSettings) -> bool:
             user=settings.user,
             password=settings.password,
             connection_timeout=settings.connect_timeout,
+            **settings.ssl_options(),
         )
     except MySQLError as exc:
         raise SchemaError(

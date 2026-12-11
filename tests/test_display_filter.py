@@ -301,7 +301,10 @@ class TestSafety:
 
 class TestPresetsAndComposition:
     def test_every_required_preset_exists(self) -> None:
-        assert {p.key for p in PROTOCOL_PRESETS} == {"HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP"}
+        # OTHER added by the Major Improvement (Part 3: "other" protocol filter).
+        assert {p.key for p in PROTOCOL_PRESETS} == {
+            "HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP", "OTHER",
+        }
         assert {p.key for p in DIRECTION_PRESETS} == {"INCOMING", "OUTGOING", "TRANSIT"}
 
     def test_every_preset_compiles(self) -> None:

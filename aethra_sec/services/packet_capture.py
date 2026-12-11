@@ -34,6 +34,7 @@ from aethra_sec.analytics.anomaly_rules import (
     thresholds_from_settings,
 )
 from aethra_sec.analytics.display_filter import validate_filter
+from aethra_sec.analytics.flow_correlation import DEFAULT_RESPONSE_TIMEOUT, FlowCorrelator
 from aethra_sec.analytics.domain_correlation import (
     DomainResolver,
     learn_from_packet,
@@ -123,6 +124,11 @@ LOGGER = get_logger("services.capture")
 WORKER_YIELD_INTERVAL = 0.020
 WORKER_YIELD_SECONDS = 0.001
 
+#: Wait before replacing a capture process that ended on its own, and the window
+#: over which repeated exits are counted against capture.auto_restart_limit.
+AUTO_RESTART_DELAY_SECONDS = 2.0
+AUTO_RESTART_WINDOW_SECONDS = 600
+
 
 @dataclass
 class PipelineCounters:
@@ -195,6 +201,17 @@ class PacketCaptureService:
             max_entries=settings.get_int("capture.domain_cache_entries", 4096),
         )
         self.counters = PipelineCounters()
+        #: Request/response classification and flow correlation. Runs on the
+        #: worker beside the rules, and never feeds back into them: whether a
+        #: request was answered changes no threshold and suppresses no alert.
+        self.flows = FlowCorrelator(
+            response_timeout=settings.get_int(
+                "capture.response_timeout_seconds", int(DEFAULT_RESPONSE_TIMEOUT)
+            )
+        )
+        #: Called with each stored or extended detection, so its response
+        #: evidence can be followed (see services.response_verification).
+        self.episode_listener: Any = None
         #: Recent packets and the display filter applied to them. Owned here,
         #: beside the pipeline that feeds it, so what the table can show and
         #: the counts behind it do not depend on which screen happens to be
@@ -235,6 +252,15 @@ class PacketCaptureService:
         #: per-packet path. Addresses repeat heavily, so this hits almost
         #: always; it is cleared with the subnets it was derived from.
         self._onlink_cache: dict[str, bool] = {}
+        #: How the running session's reader was built, so the capture can be
+        #: restarted the same way if TShark exits on its own.
+        self._reader_class: Any = None
+        self._reader_options: dict[str, Any] = {}
+        #: Counters of the readers this session has already replaced, so the
+        #: totals shown do not fall back to zero after an automatic restart.
+        self._carried: dict[str, int] = {}
+        #: Monotonic times of this session's automatic restarts.
+        self._restart_times: list[float] = []
 
         settings.add_listener(self._on_setting_changed)
 
@@ -324,7 +350,9 @@ class PacketCaptureService:
     def statistics(self) -> CaptureStatistics:
         """Real capture counters for the UI and health screen."""
         reader = self._reader
-        reader_counters = reader.counters.snapshot() if reader else {}
+        reader_counters = dict(reader.counters.snapshot()) if reader else {}
+        for key, value in self._carried.items():
+            reader_counters[key] = int(reader_counters.get(key, 0) or 0) + value
         pipeline = self.counters.snapshot()
         # Read the property, not the field: it reconciles against the real
         # process, so a capture that has died is reported as FAILED here.
@@ -489,6 +517,8 @@ class PacketCaptureService:
             # counts are dropped and this interface's addresses are read
             # again. The display filter is kept across the restart.
             self.view.begin_session(self._interface)
+            if getattr(self, "flows", None) is not None:
+                self.flows.reset()
             # Resolved ONCE, here, off the detection path. Enumerating the
             # interfaces runs `tshark -D`, measured at 5.2-6.1 s per call on
             # this machine, and _adapter_packets used to do it on every
@@ -534,9 +564,16 @@ class PacketCaptureService:
                 reader_options["ring_files"] = max(
                     0, self._settings.get_int("capture.pcap_ring_files", 8)
                 )
+                reader_options["kernel_buffer_mb"] = max(
+                    0, self._settings.get_int("capture.kernel_buffer_mb", 64)
+                )
                 reader = FieldCaptureReader(self._interface, self._queue, **reader_options)
             else:
                 reader = LiveCaptureReader(self._interface, self._queue, **reader_options)
+            self._reader_class = type(reader)
+            self._reader_options = dict(reader_options)
+            self._carried = {}
+            self._restart_times = []
             try:
                 reader.start()
             except (CaptureError, ToolUnavailableError) as exc:
@@ -738,8 +775,101 @@ class PacketCaptureService:
                         f"The capture stopped unexpectedly ({reason})."
                         if reason else "The capture stopped unexpectedly."
                     )
+            unexpected = (
+                not self._stop_worker.is_set()
+                and self._state not in (CaptureState.STOPPING, CaptureState.STOPPED)
+            )
         if reason and reason != "operator request":
             LOGGER.info("Capture reader ended: %s", reason)
+        if unexpected:
+            self._schedule_recovery(reason)
+
+    # ------------------------------------------------------------------
+    # Automatic recovery
+    # ------------------------------------------------------------------
+    def _schedule_recovery(self, reason: str) -> None:
+        """Restart a capture whose TShark process ended without being asked to.
+
+        On 27 October 2026 TShark exited during a UDP flood at 22:56:15 and
+        nothing restarted it: the application ran on, raised a notification,
+        and captured nothing until an operator restarted capture at 23:28:00 -
+        the 31-minute blackout reported in the evaluation. The worker, the
+        detection rules and the session survive a reader's exit, so only the
+        reader is replaced. A reader that never delivered a packet is not
+        retried (the interface or the filter is the problem, not the process),
+        and repeated exits are bounded so a broken setup ends in FAILED rather
+        than a restart loop.
+        """
+        if not self._settings.get_bool("capture.auto_restart", True):
+            return
+        reader = self._reader
+        if reader is None or not int(reader.counters.snapshot().get("captured", 0) or 0):
+            return
+        limit = max(1, self._settings.get_int("capture.auto_restart_limit", 5))
+        now = time.monotonic()
+        with self._lock:
+            self._restart_times = [t for t in self._restart_times if now - t < AUTO_RESTART_WINDOW_SECONDS]
+            if len(self._restart_times) >= limit:
+                message = (
+                    f"The capture process ended ({reason}) {len(self._restart_times) + 1} times within "
+                    f"{AUTO_RESTART_WINDOW_SECONDS // 60} minutes; it was not restarted again."
+                )
+                self._last_error = message
+                give_up = True
+            else:
+                self._restart_times.append(now)
+                give_up = False
+        if give_up:
+            LOGGER.error(message)
+            self._audit.record(AuditAction.CAPTURE_ERROR, category=AuditCategory.MONITORING,
+                               target_type="interface", target_id=self._interface, result="FAILURE",
+                               detail=message)
+            return
+        LOGGER.warning("Capture process ended (%s); restarting it in %.0f s.", reason, AUTO_RESTART_DELAY_SECONDS)
+        timer = threading.Timer(AUTO_RESTART_DELAY_SECONDS, self._recover, args=(reason,))
+        timer.daemon = True
+        timer.start()
+
+    def _recover(self, reason: str) -> None:
+        """Replace the ended reader with a new one on the same queue and worker."""
+        with self._lock:
+            if self._stop_worker.is_set() or self._state in (CaptureState.STOPPING, CaptureState.STOPPED):
+                return
+            old = self._reader
+            if old is not None:
+                for key, value in old.counters.snapshot().items():
+                    if key in ("captured", "bytes_seen", "dropped", "decode_errors"):
+                        self._carried[key] = self._carried.get(key, 0) + int(value or 0)
+            options = dict(self._reader_options)
+            if "output_file" in options:
+                self._capture_file = self._new_capture_file()
+                options["output_file"] = self._capture_file
+            reader = self._reader_class(self._interface, self._queue, **options)
+            try:
+                reader.start()
+            except (CaptureError, ToolUnavailableError) as exc:
+                self._state = CaptureState.FAILED
+                self._last_error = exc.user_message
+                failed = exc.user_message
+            else:
+                self._reader = reader
+                self._state = CaptureState.CAPTURING
+                self._last_error = ""
+                failed = ""
+            restarts = len(self._restart_times)
+        if failed:
+            LOGGER.error("Automatic capture restart failed: %s", failed)
+            self._audit.record(AuditAction.CAPTURE_ERROR, category=AuditCategory.MONITORING,
+                               target_type="interface", target_id=self._interface, result="FAILURE",
+                               detail=f"Automatic restart after '{reason}' failed: {failed}")
+            return
+        detail = (f"Capture restarted automatically on '{self._interface}' after the capture process "
+                  f"ended ({reason}); restart {restarts} in the last {AUTO_RESTART_WINDOW_SECONDS // 60} minutes.")
+        LOGGER.warning(detail)
+        self._audit.record(AuditAction.CAPTURE_STARTED, category=AuditCategory.MONITORING,
+                           target_type="interface", target_id=self._interface, detail=detail)
+        self._bus.publish(EventType.CAPTURE_STARTED, CaptureStatusPayload(
+            interface=self._interface, detail="Capture restarted automatically", started_at=self._started_at))
 
     # ------------------------------------------------------------------
     # Worker
@@ -790,6 +920,8 @@ class PacketCaptureService:
                 last_ui = now
 
             if (now - last_stats) >= 1.0:
+                if getattr(self, "flows", None) is not None:
+                    self.flows.expire()
                 self._publish_stats()
                 self._flush_aggregate()
                 self._flush_host_observations()
@@ -822,6 +954,12 @@ class PacketCaptureService:
             self.counters.processed += 1
 
         self.analyzer.observe(packet)
+        flows = getattr(self, "flows", None)
+        if flows is not None:
+            try:
+                flows.observe(packet)
+            except Exception:  # noqa: BLE001 - classification must never stop capture
+                LOGGER.exception("Could not classify a packet.")
         # Learn any domain this frame actually states, so the frames that
         # follow it - which carry an address and no name - can be attributed.
         # Reads fields already extracted, so it costs no extra dissection, and
@@ -841,7 +979,7 @@ class PacketCaptureService:
                     packet.dst_port, packet.protocol[:16],
                     packet.app_protocol[:24], packet.length, packet.ttl,
                     packet.tcp_flags, packet.src_mac[:17], packet.dst_mac[:17],
-                    packet.info[:255],
+                    packet.info[:255], packet.packet_type[:24] or None,
                 )
             )
 
@@ -1286,6 +1424,20 @@ class PacketCaptureService:
                 ),
             )
 
+    def _notify_episode(self, record: Any, observed_at: datetime | None) -> None:
+        """Hand a stored detection to the response tracker, if one is attached."""
+        listener = getattr(self, "episode_listener", None)
+        if listener is None or not getattr(record, "id", None):
+            return
+        try:
+            if observed_at is not None and (
+                record.last_seen is None or observed_at > record.last_seen
+            ):
+                record.last_seen = observed_at
+            listener(record)
+        except Exception:  # noqa: BLE001 - evidence must not stop detection
+            LOGGER.exception("Could not follow detection %s.", getattr(record, "id", "?"))
+
     def _store_anomaly(self, anomaly: Any) -> None:
         """Persist a fired rule, folding repeats into the existing record."""
         try:
@@ -1367,6 +1519,7 @@ class PacketCaptureService:
                             "detection %s.", anomaly.src_ip, anomaly.dst_ip, existing.id,
                         )
                 self._fold_into_episode(existing, anomaly)
+                self._notify_episode(existing, anomaly.last_seen)
                 with self.counters._lock:  # noqa: SLF001
                     self.counters.anomalies_suppressed += 1
                 LOGGER.debug(
@@ -1400,6 +1553,7 @@ class PacketCaptureService:
             anomaly.id = self._alerts.insert_anomaly(anomaly)
             with self.counters._lock:  # noqa: SLF001
                 self.counters.anomalies_raised += 1
+            self._notify_episode(anomaly, anomaly.last_seen)
             self._bus.publish(
                 EventType.TRAFFIC_ANOMALY_DETECTED,
                 AnomalyPayload(anomaly=anomaly, source=EvidenceSource.PYSHARK),

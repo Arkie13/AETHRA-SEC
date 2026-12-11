@@ -170,6 +170,26 @@ class CapturedPacket:
     arp_target_mac: str = ""
     tcp_seq: int | None = None
     tcp_ack: int | None = None
+    #: ICMP / ICMPv6 echo identifier and sequence number, and the DNS
+    #: transaction ID. These are what pair a request with its reply; without
+    #: them a reply can only be guessed at, so None means "cannot be paired".
+    icmp_ident: int | None = None
+    icmp_seq: int | None = None
+    dns_id: int | None = None
+    #: Request/response classification - see
+    #: :mod:`aethra_sec.analytics.packet_classification`. Empty until the
+    #: capture worker has classified the packet.
+    packet_type: str = ""
+    #: Why that type was chosen ("TCP flags SYN", "ICMP type 8"), so the
+    #: classification can be audited rather than trusted.
+    type_basis: str = ""
+    #: Bidirectional flow this packet belongs to: both directions of one
+    #: conversation share it. Empty when the packet has no endpoints.
+    flow_id: str = ""
+    #: Correlation state at the moment the packet was processed, from
+    #: :mod:`aethra_sec.analytics.flow_correlation`. A request starts as
+    #: AWAITING RESPONSE; the flow - not this packet - records what followed.
+    correlation: str = ""
 
     @property
     def flags_text(self) -> str:

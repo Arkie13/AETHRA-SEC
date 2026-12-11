@@ -139,6 +139,7 @@ PER_TEST_TABLES = (
     # listing it first keeps the order meaningful even though the truncation
     # runs with FOREIGN_KEY_CHECKS off.
     "anomaly_severity_transitions",
+    "anomaly_response_observations", "firewall_evidence", "mitigation_actions",
     "traffic_anomalies", "scan_findings", "ports", "scan_hosts", "scans",
     "traffic_records", "traffic_aggregates", "host_observations",
     "trusted_hosts", "hosts", "notification_reads", "notifications",

@@ -26,6 +26,9 @@ AUTHORIZED_USE_NOTICE = (
     "decision."
 )
 
+#: Who built it and for what, shown on the sign-in window.
+PROJECT_INFO = "Capstone project · ISU-E CCSICT · BSIT 4-2 NETSEC, Group 3"
+
 EDUCATIONAL_USE_NOTICE = (
     "Intended for academic Network Security laboratories and authorised "
     "internal LAN environments."

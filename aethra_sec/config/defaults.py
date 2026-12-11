@@ -248,6 +248,38 @@ CAPTURE_SETTINGS: tuple[SettingSpec, ...] = (
         maximum=1_000_000,
     ),
     SettingSpec(
+        "capture.auto_restart",
+        True,
+        "bool",
+        "capture",
+        "Restart packet capture automatically when the capture process ends "
+        "without being asked to, so monitoring resumes within seconds instead "
+        "of waiting for an operator. Every restart is written to the audit log.",
+    ),
+    SettingSpec(
+        "capture.auto_restart_limit",
+        5,
+        "int",
+        "capture",
+        "How many automatic restarts are allowed within ten minutes. Beyond "
+        "this the capture is left stopped and reported as failed, so a broken "
+        "setup does not restart in a loop.",
+        minimum=1,
+        maximum=100,
+    ),
+    SettingSpec(
+        "capture.kernel_buffer_mb",
+        64,
+        "int",
+        "capture",
+        "Size of the capture driver's buffer, in megabytes, passed to TShark "
+        "as -B. It holds packets while the pipeline is briefly behind, such as "
+        "during a flood burst, instead of the driver discarding them. 0 keeps "
+        "TShark's default of 2 MB.",
+        minimum=0,
+        maximum=1_024,
+    ),
+    SettingSpec(
         "capture.pcap_ring_mb",
         64,
         "int",

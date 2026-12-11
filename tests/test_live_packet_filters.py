@@ -322,8 +322,15 @@ class TestCountersAndFilterAgree:
         assert [key for key, _ in DIRECTION_BUTTONS] == [
             "", "INCOMING", "OUTGOING", "TRANSIT",
         ]
+        # OTHER and the request/response views were added by the Major
+        # Improvement (Part 3).
         assert [key for key, _ in PROTOCOL_BUTTONS] == [
-            "HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP",
+            "HTTP", "HTTPS", "SITES", "TCP", "UDP", "ICMP", "DNS", "ARP", "OTHER",
+        ]
+        from aethra_sec.ui.screens.traffic import CLASS_BUTTONS
+
+        assert [key for key, _ in CLASS_BUTTONS] == [
+            "REQUESTS", "RESPONSES", "REPLIES", "UNMATCHED", "UNKNOWN",
         ]
 
     def test_every_bar_view_resolves_to_a_preset(self) -> None:

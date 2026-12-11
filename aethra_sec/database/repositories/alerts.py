@@ -28,6 +28,7 @@ from aethra_sec.models.enums import (
     ThreatCategory,
 )
 from aethra_sec.models.threat import TrafficAnomaly
+from aethra_sec.security.record_seal import SEALED_TABLES, RecordSealer, SealReport
 from aethra_sec.utils.timeutil import to_db, utcnow
 
 _ALERT_FILTERABLE = {
@@ -70,6 +71,60 @@ _ANOMALY_SELECT = (
 
 class AlertRepository(Repository):
     """Persists real Snort alerts and deterministic traffic anomalies."""
+
+    def __init__(self, db: Any, sealer: RecordSealer | None = None) -> None:
+        """Bind to ``db``; rows are sealed with ``sealer`` (the installation key by default)."""
+        super().__init__(db)
+        self._sealer = sealer
+
+    @property
+    def sealer(self) -> RecordSealer:
+        """The sealer, loading the installation key on first use."""
+        if self._sealer is None:
+            self._sealer = RecordSealer.from_file()
+        return self._sealer
+
+    # ------------------------------------------------------------------
+    # Integrity seals
+    # ------------------------------------------------------------------
+    def _reseal(self, table: str, where: str, params: tuple[Any, ...]) -> None:
+        """Recompute the seal of the rows the application just wrote.
+
+        Every write to ``snort_alerts`` and ``traffic_anomalies`` in this class
+        ends here, so a row's seal always matches what the application stored.
+        A change made anywhere else leaves it stale for :meth:`verify_seals`.
+        """
+        rows = self.db.query(
+            f"SELECT {', '.join(SEALED_TABLES[table])} FROM {table} WHERE {where}", params
+        )
+        if rows:
+            self.db.execute_many(
+                f"UPDATE {table} SET integrity_seal = %s WHERE id = %s",
+                [(self.sealer.seal_row(table, row), int(row["id"])) for row in rows],
+            )
+
+    def verify_seals(self, batch_size: int = 5000) -> dict[str, SealReport]:
+        """Check every alert's and detection's seal against its current contents."""
+        reports = {}
+        for table, fields in SEALED_TABLES.items():
+            columns = ", ".join((*fields, "integrity_seal"))
+            checked, altered, unsealed, last_id = 0, [], [], 0
+            while True:
+                rows = self.db.query(
+                    f"SELECT {columns} FROM {table} WHERE id > %s ORDER BY id LIMIT %s",
+                    (last_id, int(batch_size)),
+                )
+                if not rows:
+                    break
+                for row in rows:
+                    checked += 1
+                    if not row.get("integrity_seal"):
+                        unsealed.append(int(row["id"]))
+                    elif not self.sealer.row_is_intact(table, row):
+                        altered.append(int(row["id"]))
+                last_id = int(rows[-1]["id"])
+            reports[table] = SealReport(checked=checked, altered=tuple(altered), unsealed=tuple(unsealed))
+        return reports
 
     # ------------------------------------------------------------------
     # Mapping
@@ -256,6 +311,7 @@ class AlertRepository(Repository):
                 "received_at = %s WHERE id = %s",
                 (to_db(observed_at), alert_id),
             )
+            self._reseal("snort_alerts", "id = %s", (alert_id,))
             return
         self.db.execute(
             "UPDATE snort_alerts SET duplicate_count = duplicate_count + 1, "
@@ -264,10 +320,11 @@ class AlertRepository(Repository):
             "WHERE id = %s",
             (to_db(observed_at), to_db(alert_time), to_db(alert_time), alert_id),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
 
     def insert_alert(self, alert: SnortAlert) -> int:
         """Insert one real Snort alert and return its id."""
-        return self.db.insert(
+        alert_id = self.db.insert(
             "INSERT INTO snort_alerts (alert_time, received_at, time_source, "
             "generator_id, signature_id, revision, message, classification, "
             "priority, severity, protocol, src_ip, src_port, dst_ip, dst_port, "
@@ -295,6 +352,8 @@ class AlertRepository(Repository):
                 to_db(alert.created_at or utcnow()),
             ),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
+        return alert_id
 
     def raise_alert_grade(
         self, alert_id: int, packets_per_second: float, severity: "Severity"
@@ -316,6 +375,7 @@ class AlertRepository(Repository):
             "WHERE id = %s",
             (round(float(packets_per_second), 1), value, value, value, alert_id),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
 
     def get_alert(self, alert_id: int) -> SnortAlert | None:
         """Fetch one alert."""
@@ -431,6 +491,7 @@ class AlertRepository(Repository):
             "UPDATE snort_alerts SET incident_id = %s WHERE id = %s",
             (incident_id, alert_id),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
 
     def set_alert_status(self, alert_id: int, status: AlertStatus) -> None:
         """Change an alert's analyst workflow status."""
@@ -438,6 +499,7 @@ class AlertRepository(Repository):
             "UPDATE snort_alerts SET status = %s WHERE id = %s",
             (str(status), alert_id),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
 
     def set_alert_evaluation(
         self, alert_id: int, evaluation: EvaluationLabel, user_id: int | None
@@ -448,6 +510,7 @@ class AlertRepository(Repository):
             "evaluated_at = %s WHERE id = %s",
             (str(evaluation), user_id, to_db(utcnow()), alert_id),
         )
+        self._reseal("snort_alerts", "id = %s", (alert_id,))
 
     def count_alerts(self) -> int:
         """Total stored alerts."""
@@ -571,11 +634,16 @@ class AlertRepository(Repository):
         Returns:
             How many alerts moved.
         """
-        return self.db.execute(
+        now = to_db(utcnow())
+        moved = self.db.execute(
             "UPDATE snort_alerts SET status = %s, evaluated_by = %s, "
             "evaluated_at = %s WHERE status = %s",
-            (str(AlertStatus.REVIEWED), user_id, to_db(utcnow()), str(AlertStatus.NEW)),
+            (str(AlertStatus.REVIEWED), user_id, now, str(AlertStatus.NEW)),
         )
+        if moved:
+            self._reseal("snort_alerts", "status = %s AND evaluated_at = %s AND evaluated_by <=> %s",
+                         (str(AlertStatus.REVIEWED), now, user_id))
+        return moved
 
     def reliability_counters(self) -> dict[str, int]:
         """Alert reliability statistics computed from stored rows (§84)."""
@@ -701,6 +769,7 @@ class AlertRepository(Repository):
             "UPDATE traffic_anomalies SET evidence = %s WHERE id = %s",
             (encode_json(evidence), anomaly_id),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
 
     def anomaly_with_start(
         self, dedup_key_parts: tuple[str, str, str, int | None], first_seen: datetime
@@ -744,7 +813,7 @@ class AlertRepository(Repository):
     def insert_anomaly(self, anomaly: TrafficAnomaly) -> int:
         """Insert one deterministic traffic anomaly."""
         now = utcnow()
-        return self.db.insert(
+        anomaly_id = self.db.insert(
             "INSERT INTO traffic_anomalies (rule_id, category, title, "
             "observation, why_it_matters, what_to_check, severity, confidence, "
             "src_ip, dst_ip, dst_port, protocol, interface, observed_value, "
@@ -776,6 +845,8 @@ class AlertRepository(Repository):
                 str(anomaly.severity),
             ),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
+        return anomaly_id
 
     def raise_anomaly_pps(self, anomaly_id: int, packets_per_second: float) -> None:
         """Raise an episode's recorded pps to ``packets_per_second`` if higher.
@@ -797,6 +868,7 @@ class AlertRepository(Repository):
             "WHERE id = %s",
             (round(float(packets_per_second), 1), anomaly_id),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
 
     def record_episode_measurement(
         self,
@@ -837,6 +909,7 @@ class AlertRepository(Repository):
             "WHERE id = %s",
             (document, round(float(rate), 3), document, anomaly_id),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
 
     def update_anomaly_occurrence(
         self,
@@ -879,6 +952,7 @@ class AlertRepository(Repository):
                     round(observed_value, 3), anomaly_id,
                 ),
             )
+            self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
             return
         # FIELD() gives the severity ladder a numeric order inside SQL, so both
         # the severity and the peak are raised in the statement that writes the
@@ -919,6 +993,7 @@ class AlertRepository(Repository):
                 anomaly_id,
             ),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
 
     def record_severity_transition(
         self,
@@ -1086,11 +1161,15 @@ class AlertRepository(Repository):
         Returns:
             How many anomalies this call marked.
         """
-        return self.db.execute(
+        now = to_db(utcnow())
+        marked = self.db.execute(
             "UPDATE traffic_anomalies SET reviewed_at = %s, reviewed_by = %s "
             "WHERE reviewed_at IS NULL",
-            (to_db(utcnow()), user_id),
+            (now, user_id),
         )
+        if marked:
+            self._reseal("traffic_anomalies", "reviewed_at = %s AND reviewed_by <=> %s", (now, user_id))
+        return marked
 
     def mark_anomaly_reviewed(self, anomaly_id: int, user_id: int | None) -> bool:
         """Stamp one anomaly as read by ``user_id``.
@@ -1103,13 +1182,16 @@ class AlertRepository(Repository):
         Returns:
             True when this call was the one that marked it.
         """
-        return bool(
+        marked = bool(
             self.db.execute(
                 "UPDATE traffic_anomalies SET reviewed_at = %s, reviewed_by = %s "
                 "WHERE id = %s AND reviewed_at IS NULL",
                 (to_db(utcnow()), user_id, anomaly_id),
             )
         )
+        if marked:
+            self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
+        return marked
 
     def set_anomaly_evaluation(
         self, anomaly_id: int, evaluation: EvaluationLabel, user_id: int | None
@@ -1145,6 +1227,7 @@ class AlertRepository(Repository):
                 "WHERE id = %s AND reviewed_at IS NULL",
                 (to_db(utcnow()), user_id, anomaly_id),
             )
+            self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
         return bool(changed)
 
     # ------------------------------------------------------------------
@@ -1270,6 +1353,7 @@ class AlertRepository(Repository):
             "UPDATE traffic_anomalies SET incident_id = %s WHERE id = %s",
             (incident_id, anomaly_id),
         )
+        self._reseal("traffic_anomalies", "id = %s", (anomaly_id,))
 
     def count_anomalies_in_period(
         self, start: datetime | None, end: datetime | None = None

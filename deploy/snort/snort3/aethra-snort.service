@@ -1,0 +1,17 @@
+[Unit]
+Description=Snort 3 sensor for AETHRA-SEC (passive, alert_json)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Passive afpacket capture on the monitored interface. Snort opens the socket
+# as root, then drops to the snort user. -m 027 + the setgid "adm" log
+# directory make alert_json.txt readable by members of "adm" (the AETHRA-SEC
+# operator account) and nobody else.
+ExecStart=/usr/sbin/snort -c /etc/snort/aethra.lua -i eth0 --daq afpacket -l /var/log/snort -m 027 -u snort -g snort -q
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

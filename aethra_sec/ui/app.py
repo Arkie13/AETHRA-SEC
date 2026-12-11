@@ -387,7 +387,11 @@ class MainWindow:
         self._search_var = tk.StringVar()
         self._search_entry = ttk.Entry(
             search_host, textvariable=self._search_var, style="Search.TEntry",
-            width=34, font=self.fonts.body,
+            # 22 characters, not 34: the placeholder still fits, and the
+            # ~90px returned to the status rail is what lets it name each
+            # subsystem (DB, NMAP, ...) at 1552px instead of showing five
+            # unlabelled dots whose meaning was colour and tooltip only.
+            width=22, font=self.fonts.body,
         )
         self._search_entry.pack(side="left")
         self._search_entry.insert(0, SEARCH_PLACEHOLDER)
@@ -617,7 +621,11 @@ class MainWindow:
         # has scrolled off the bottom is navigation the operator has lost. The
         # entries live in a scroller so every one of them stays reachable.
         self._nav_scroller = ScrollableFrame(
-            self.sidebar, style="Sidebar.TFrame", background=PALETTE.surface
+            self.sidebar, style="Sidebar.TFrame", background=PALETTE.surface,
+            # The track appears only when the entries overflow: on a window
+            # tall enough for all of them it was a permanent grey bar between
+            # the navigation and the page that scrolled nothing.
+            autohide=True,
         )
         self._nav_scroller.pack(fill="both", expand=True)
         nav_host = self._nav_scroller.interior

@@ -215,12 +215,22 @@ class TestSeverityBanding:
         assert sorted(fills) == ["accent_soft", "critical_soft", "high_soft"]
 
     def test_a_band_is_darker_than_the_text_it_sits_under(self) -> None:
-        """The row is a hint; the text stays the thing being read."""
+        """Dark theme: the row is a hint; the bright text stays the thing read."""
+        dark = theme_module.DARK_PALETTE
         for fill, colour in (
-            (PALETTE.critical_soft, PALETTE.critical),
-            (PALETTE.high_soft, PALETTE.high),
+            (dark.critical_soft, dark.critical),
+            (dark.high_soft, dark.high),
         ):
             assert _luminance(fill) < _luminance(colour)
+
+    def test_a_light_band_is_paler_than_the_text_it_sits_under(self) -> None:
+        """Light theme (the default): a pale band under darker severity text."""
+        light = theme_module.LIGHT_PALETTE
+        for fill, colour in (
+            (light.critical_soft, light.critical),
+            (light.high_soft, light.high),
+        ):
+            assert _luminance(fill) > _luminance(colour)
 
 
 def _luminance(colour: str) -> int:
